@@ -1,0 +1,7 @@
+/target/
+**/*.rs.bk
+*.pdb
+veilseed_demo.db
+safe_dev.db
+audit.html
+*.tmp

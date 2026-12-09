@@ -1,0 +1,47 @@
+# Example VeilSeed Policy
+version = 1
+
+[global]
+default_email_domain = "example.test"
+preserve_nulls = true
+batch_size = 5000
+auto_scrub_json = true
+
+[subset]
+root = "users"
+limit = 2
+include_upstream = true
+include_downstream = true
+seed = 42
+
+[tables.organizations.columns.billing_email]
+strategy = "fake_email"
+domain = "email"
+
+[tables.users.columns.full_name]
+strategy = "fake_name"
+domain = "full_name"
+
+[tables.users.columns.email]
+strategy = "fake_email"
+domain = "email"
+
+[tables.users.columns.phone]
+strategy = "fake_phone"
+domain = "phone"
+
+[tables.users.columns.ssn]
+strategy = "fake_ssn"
+domain = "ssn"
+
+[tables.users.columns.birth_date]
+strategy = "date_shift"
+shift_days = 90
+
+[tables.orders.columns.customer_email]
+strategy = "fake_email"
+domain = "email"
+
+[tables.orders.columns.card_number]
+strategy = "fake_cc"
+domain = "credit_card"
