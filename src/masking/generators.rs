@@ -120,10 +120,16 @@ pub fn fake_email(
     preserve_domain: bool,
     default_domain: &str,
 ) -> String {
+    const B36: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let h = masker.derive_bytes(domain, input);
     let f = u64::from_le_bytes(h[0..8].try_into().unwrap());
     let l = u64::from_le_bytes(h[8..16].try_into().unwrap());
-    let suffix = u16::from_le_bytes(h[16..18].try_into().unwrap()) % 9000 + 1000;
+    let mut s_val = u64::from_le_bytes(h[16..24].try_into().unwrap());
+    let mut suffix = String::with_capacity(8);
+    for _ in 0..8 {
+        suffix.push(B36[(s_val % 36) as usize] as char);
+        s_val /= 36;
+    }
 
     let first = FIRST_NAMES[(f as usize) % FIRST_NAMES.len()].to_ascii_lowercase();
     let last = LAST_NAMES[(l as usize) % LAST_NAMES.len()].to_ascii_lowercase();
@@ -293,7 +299,7 @@ pub fn fake_iban(masker: &DeterministicMasker, domain: &str, input: &str) -> Str
     format!("{cc}{check:02}{bban}")
 }
 
-/// Generates a deterministic synthetic IPv4 (RFC 5737 TEST-NET-3 / 203.0.113.X or 198.51.100.X) or IPv6.
+/// Generates a deterministic synthetic IPv4 (RFC 6598 100.64.0.0/10 non-public space) or RFC 3849 IPv6.
 pub fn fake_ip(masker: &DeterministicMasker, domain: &str, input: &str) -> String {
     let h = masker.derive_bytes(domain, input);
     if input.contains(':') {
@@ -305,13 +311,10 @@ pub fn fake_ip(masker: &DeterministicMasker, domain: &str, input: &str) -> Strin
             .collect();
         format!("2001:0db8:{}", segs.join(":"))
     } else {
-        let subnet = if h[0].is_multiple_of(2) {
-            "198.51.100"
-        } else {
-            "203.0.113"
-        };
-        let host = (h[1] % 253) + 1;
-        format!("{subnet}.{host}")
+        let second = 64 + (h[0] % 64);
+        let third = h[1];
+        let fourth = (h[2] % 253) + 1;
+        format!("100.{second}.{third}.{fourth}")
     }
 }
 

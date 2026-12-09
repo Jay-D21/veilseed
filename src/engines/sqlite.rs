@@ -1,7 +1,7 @@
 use crate::config::{ColumnPolicy, MaskStrategy, SubsetPolicy, VeilPolicy};
 use crate::engines::RunSummary;
 use crate::graph::{ColumnInfo, ForeignKeyEdge, SchemaGraph, TableSchema};
-use crate::masking::DeterministicMasker;
+use crate::masking::{DeterministicMasker, MaskMemo};
 use crate::pii::{PiiScanner, ScanReport};
 use anyhow::Context;
 use rusqlite::types::ValueRef;
@@ -210,88 +210,103 @@ pub fn compute_subset_rowids(
     };
 
     let seed_ids = deterministic_sample_i64(&all_root_ids, target_count, subset.seed);
-    selected.get_mut(&subset.root).unwrap().extend(seed_ids);
-
-    // 2. Bidirectional fixed-point closure across all FK edges
-    //    For each table, map (col_name -> value_str -> Vec<rowid>) lazily or query via temp batches.
-    //    Using direct SQLite queries with chunked IN (...) is fast and handles composite/arbitrary types.
-    loop {
-        let mut added_any = false;
-
-        for edge in &graph.edges {
-            if !graph.tables.contains_key(&edge.from_table)
-                || !graph.tables.contains_key(&edge.to_table)
-            {
-                continue;
+    let mut frontier: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    {
+        let root_set = selected.get_mut(&subset.root).unwrap();
+        let mut root_frontier = Vec::with_capacity(seed_ids.len());
+        for rid in seed_ids {
+            if root_set.insert(rid) {
+                root_frontier.push(rid);
             }
+        }
+        if !root_frontier.is_empty() {
+            frontier.insert(subset.root.clone(), root_frontier);
+        }
+    }
 
-            // Downstream: parent selected -> pull matching children
-            if subset.include_downstream {
-                let parent_rowids: Vec<i64> = selected
-                    .get(&edge.to_table)
-                    .unwrap()
-                    .iter()
-                    .copied()
-                    .collect();
-                if !parent_rowids.is_empty() {
-                    let parent_vals = fetch_column_values_by_rowids(
-                        conn,
-                        &edge.to_table,
-                        &edge.to_column,
-                        &parent_rowids,
-                    )?;
-                    if !parent_vals.is_empty() {
-                        let child_rowids = fetch_rowids_matching_values(
-                            conn,
-                            &edge.from_table,
-                            &edge.from_column,
-                            &parent_vals,
-                        )?;
-                        let target_set = selected.get_mut(&edge.from_table).unwrap();
-                        for rid in child_rowids {
-                            if target_set.insert(rid) {
-                                added_any = true;
-                            }
-                        }
-                    }
+    // 2. Two-phase directed frontier closure (Phase A: Downstream descendants, Phase B: Upstream ancestors/lookups).
+    //    Running Downstream first then Upstream prevents fanout explosion (e.g. users -> org -> ALL users).
+    if subset.include_downstream {
+        let mut down_frontier = frontier.clone();
+        while !down_frontier.is_empty() {
+            let mut next_frontier: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+            for edge in &graph.edges {
+                if !graph.tables.contains_key(&edge.from_table)
+                    || !graph.tables.contains_key(&edge.to_table)
+                {
+                    continue;
                 }
-            }
-
-            // Upstream: child selected -> pull required parents
-            if subset.include_upstream {
-                let child_rowids: Vec<i64> = selected
-                    .get(&edge.from_table)
-                    .unwrap()
-                    .iter()
-                    .copied()
-                    .collect();
-                if !child_rowids.is_empty() {
-                    let fk_vals = fetch_column_values_by_rowids(
-                        conn,
-                        &edge.from_table,
-                        &edge.from_column,
-                        &child_rowids,
-                    )?;
-                    if !fk_vals.is_empty() {
-                        let parent_rowids = fetch_rowids_matching_values(
+                if let Some(parent_rowids) = down_frontier.get(&edge.to_table) {
+                    if !parent_rowids.is_empty() {
+                        let parent_vals = fetch_column_values_by_rowids(
                             conn,
                             &edge.to_table,
                             &edge.to_column,
-                            &fk_vals,
+                            parent_rowids,
                         )?;
-                        let target_set = selected.get_mut(&edge.to_table).unwrap();
-                        for rid in parent_rowids {
-                            if target_set.insert(rid) {
-                                added_any = true;
+                        if !parent_vals.is_empty() {
+                            let child_rowids = fetch_rowids_matching_values(
+                                conn,
+                                &edge.from_table,
+                                &edge.from_column,
+                                &parent_vals,
+                            )?;
+                            let target_set = selected.get_mut(&edge.from_table).unwrap();
+                            let nf = next_frontier.entry(edge.from_table.clone()).or_default();
+                            for rid in child_rowids {
+                                if target_set.insert(rid) {
+                                    nf.push(rid);
+                                }
                             }
                         }
                     }
                 }
             }
+            down_frontier = next_frontier;
         }
+    }
 
-        if !added_any {
-            break;
+    if subset.include_upstream {
+        let mut up_frontier: BTreeMap<String, Vec<i64>> = selected
+            .iter()
+            .filter(|(_, set)| !set.is_empty())
+            .map(|(k, set)| (k.clone(), set.iter().copied().collect()))
+            .collect();
+        while !up_frontier.is_empty() {
+            let mut next_frontier: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+            for edge in &graph.edges {
+                if !graph.tables.contains_key(&edge.from_table)
+                    || !graph.tables.contains_key(&edge.to_table)
+                {
+                    continue;
+                }
+                if let Some(child_rowids) = up_frontier.get(&edge.from_table) {
+                    if !child_rowids.is_empty() {
+                        let fk_vals = fetch_column_values_by_rowids(
+                            conn,
+                            &edge.from_table,
+                            &edge.from_column,
+                            child_rowids,
+                        )?;
+                        if !fk_vals.is_empty() {
+                            let parent_rowids = fetch_rowids_matching_values(
+                                conn,
+                                &edge.to_table,
+                                &edge.to_column,
+                                &fk_vals,
+                            )?;
+                            let target_set = selected.get_mut(&edge.to_table).unwrap();
+                            let nf = next_frontier.entry(edge.to_table.clone()).or_default();
+                            for rid in parent_rowids {
+                                if target_set.insert(rid) {
+                                    nf.push(rid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            up_frontier = next_frontier;
         }
     }
 
@@ -342,7 +357,7 @@ pub fn run_sqlite(
 
     let mut dst_conn = Connection::open(target)?;
     dst_conn.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF;",
+        "PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536; PRAGMA foreign_keys = OFF;",
     )?;
 
     // Copy table DDLs first
@@ -369,7 +384,8 @@ pub fn run_sqlite(
 
         let topo_order = graph.topological_order();
         let auto_scrub_json = policy.global.auto_scrub_json.unwrap_or(true);
-        let batch_size = policy.global.batch_size.unwrap_or(5000).max(100);
+        let batch_size = policy.global.batch_size.unwrap_or(25000).max(100);
+        let mut memo = MaskMemo::new();
 
         let mut total_src_rows = 0usize;
         let mut total_out_rows = 0usize;
@@ -382,6 +398,10 @@ pub fn run_sqlite(
             if col_names.is_empty() {
                 continue;
             }
+
+            let unique_cols = collect_unique_columns(&src_conn, tbl)?;
+            let col_is_unique: Vec<bool> =
+                col_names.iter().map(|c| unique_cols.contains(c)).collect();
 
             let tpol = policy.tables.get(tbl);
             let mut col_policies: Vec<Option<ColumnPolicy>> = Vec::with_capacity(col_names.len());
@@ -416,11 +436,60 @@ pub fn run_sqlite(
                 escape_ident(tbl)
             );
 
-            let mut sel_stmt = src_conn.prepare(&select_sql)?;
-            let mut rows = sel_stmt.query([])?;
-
             let mut tx = dst_conn.transaction()?;
             let mut batch_count = 0usize;
+            let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(col_names.len());
+
+            if let Some(allow) = allowed_rowids {
+                if allow.is_empty() {
+                    tx.commit()?;
+                    continue;
+                }
+                if allow.len() * 2 <= schema.row_count {
+                    // Sparse subset fast-path: fetch directly by sorted rowid chunks via B-tree rowid index
+                    let mut sorted_ids: Vec<i64> = allow.iter().copied().collect();
+                    sorted_ids.sort_unstable();
+                    for chunk in sorted_ids.chunks(800) {
+                        let ph = vec!["?"; chunk.len()].join(", ");
+                        let chunk_sql = format!(
+                            "SELECT {quoted_cols} FROM \"{}\" WHERE rowid IN ({ph}) ORDER BY rowid",
+                            escape_ident(tbl)
+                        );
+                        let mut cstmt = src_conn.prepare_cached(&chunk_sql)?;
+                        let mut crows = cstmt.query(params_from_iter(chunk.iter()))?;
+                        while let Some(row) = crows.next()? {
+                            params.clear();
+                            for (i, cp_opt) in col_policies.iter().enumerate() {
+                                let val_ref = row.get_ref(i)?;
+                                params.push(transform_sqlite_value_cached(
+                                    val_ref,
+                                    cp_opt.as_ref(),
+                                    masker,
+                                    &mut memo,
+                                    auto_scrub_json,
+                                    col_is_unique[i],
+                                ));
+                            }
+                            {
+                                let mut ins_stmt = tx.prepare_cached(&insert_sql)?;
+                                ins_stmt.execute(params_from_iter(params.iter()))?;
+                            }
+                            total_out_rows += 1;
+                            batch_count += 1;
+                            if batch_count >= batch_size {
+                                tx.commit()?;
+                                tx = dst_conn.transaction()?;
+                                batch_count = 0;
+                            }
+                        }
+                    }
+                    tx.commit()?;
+                    continue;
+                }
+            }
+
+            let mut sel_stmt = src_conn.prepare(&select_sql)?;
+            let mut rows = sel_stmt.query([])?;
 
             while let Some(row) = rows.next()? {
                 let rowid: i64 = row.get(0)?;
@@ -430,11 +499,17 @@ pub fn run_sqlite(
                     }
                 }
 
-                let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(col_names.len());
+                params.clear();
                 for (i, cp_opt) in col_policies.iter().enumerate() {
                     let val_ref = row.get_ref(i + 1)?;
-                    let converted =
-                        transform_sqlite_value(val_ref, cp_opt.as_ref(), masker, auto_scrub_json);
+                    let converted = transform_sqlite_value_cached(
+                        val_ref,
+                        cp_opt.as_ref(),
+                        masker,
+                        &mut memo,
+                        auto_scrub_json,
+                        col_is_unique[i],
+                    );
                     params.push(converted);
                 }
 
@@ -461,7 +536,9 @@ pub fn run_sqlite(
             }
         }
 
-        dst_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        dst_conn.execute_batch(
+            "PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+        )?;
         let fk_violations = count_sqlite_fk_violations(&dst_conn)?;
 
         Ok(RunSummary {
@@ -614,66 +691,106 @@ pub fn count_sqlite_fk_violations(conn: &Connection) -> anyhow::Result<usize> {
     Ok(count)
 }
 
+fn collect_unique_columns(conn: &Connection, table: &str) -> anyhow::Result<HashSet<String>> {
+    let mut unique_cols = HashSet::new();
+    let idx_sql = format!("PRAGMA index_list(\"{}\")", escape_ident(table));
+    let mut stmt = conn.prepare(&idx_sql)?;
+    let idx_names: Vec<(String, i64)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (idx_name, is_unique) in idx_names {
+        if is_unique == 0 {
+            continue;
+        }
+        let info_sql = format!("PRAGMA index_info(\"{}\")", escape_ident(&idx_name));
+        let mut istmt = conn.prepare(&info_sql)?;
+        let cols: Vec<String> = istmt
+            .query_map([], |r| r.get::<_, String>(2))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if cols.len() == 1 {
+            unique_cols.insert(cols.into_iter().next().unwrap());
+        }
+    }
+    Ok(unique_cols)
+}
+
 fn transform_sqlite_value(
     val_ref: ValueRef<'_>,
     policy: Option<&ColumnPolicy>,
     masker: &DeterministicMasker,
     auto_scrub_json: bool,
 ) -> rusqlite::types::Value {
+    let mut dummy = MaskMemo::new();
+    transform_sqlite_value_cached(val_ref, policy, masker, &mut dummy, auto_scrub_json, false)
+}
+
+fn transform_sqlite_value_cached(
+    val_ref: ValueRef<'_>,
+    policy: Option<&ColumnPolicy>,
+    masker: &DeterministicMasker,
+    memo: &mut MaskMemo,
+    auto_scrub_json: bool,
+    enforce_unique: bool,
+) -> rusqlite::types::Value {
     use rusqlite::types::Value;
+
+    // Zero-allocation fast path for unconfigured non-JSON columns
+    if policy.is_none() {
+        return match val_ref {
+            ValueRef::Null => Value::Null,
+            ValueRef::Integer(i) => Value::Integer(i),
+            ValueRef::Real(f) => Value::Real(f),
+            ValueRef::Blob(b) => Value::Blob(b.to_vec()),
+            ValueRef::Text(bytes) => {
+                if auto_scrub_json {
+                    let trimmed = bytes.trim_ascii();
+                    if (trimmed.starts_with(b"{") && trimmed.ends_with(b"}"))
+                        || (trimmed.starts_with(b"[") && trimmed.ends_with(b"]"))
+                    {
+                        if let Ok(mut jv) = serde_json::from_slice::<serde_json::Value>(trimmed) {
+                            masker.auto_scrub_json_value(&mut jv);
+                            return Value::Text(jv.to_string());
+                        }
+                    }
+                }
+                Value::Text(String::from_utf8_lossy(bytes).into_owned())
+            }
+        };
+    }
+
     let raw_str_opt = value_ref_to_string(val_ref);
     let Some(raw_str) = raw_str_opt else {
         return Value::Null;
     };
 
-    if let Some(pol) = policy {
-        let masked_opt = masker.mask_value(&raw_str, pol, auto_scrub_json);
-        return match masked_opt {
-            None => Value::Null,
-            Some(ms) => match val_ref {
-                ValueRef::Integer(_) => {
-                    if let Ok(i) = ms.parse::<i64>() {
-                        Value::Integer(i)
-                    } else {
-                        Value::Text(ms)
-                    }
+    let pol = policy.unwrap();
+    let masked_opt = memo.mask_cached(masker, &raw_str, pol, auto_scrub_json, enforce_unique);
+    match masked_opt {
+        None => Value::Null,
+        Some(ms) => match val_ref {
+            ValueRef::Integer(_) => {
+                if let Ok(i) = ms.parse::<i64>() {
+                    Value::Integer(i)
+                } else {
+                    Value::Text(ms)
                 }
-                ValueRef::Real(_) => {
-                    if let Ok(f) = ms.parse::<f64>() {
-                        Value::Real(f)
-                    } else {
-                        Value::Text(ms)
-                    }
-                }
-                ValueRef::Blob(b) => {
-                    if pol.strategy == MaskStrategy::Keep {
-                        Value::Blob(b.to_vec())
-                    } else {
-                        Value::Text(ms)
-                    }
-                }
-                _ => Value::Text(ms),
-            },
-        };
-    }
-
-    // No explicit column policy: still check auto_scrub_json for embedded PII in JSON columns
-    if auto_scrub_json {
-        let t = raw_str.trim();
-        if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')) {
-            if let Ok(mut jv) = serde_json::from_str::<serde_json::Value>(t) {
-                masker.auto_scrub_json_value(&mut jv);
-                return Value::Text(jv.to_string());
             }
-        }
-    }
-
-    match val_ref {
-        ValueRef::Null => Value::Null,
-        ValueRef::Integer(i) => Value::Integer(i),
-        ValueRef::Real(f) => Value::Real(f),
-        ValueRef::Text(t) => Value::Text(String::from_utf8_lossy(t).to_string()),
-        ValueRef::Blob(b) => Value::Blob(b.to_vec()),
+            ValueRef::Real(_) => {
+                if let Ok(f) = ms.parse::<f64>() {
+                    Value::Real(f)
+                } else {
+                    Value::Text(ms)
+                }
+            }
+            ValueRef::Blob(b) => {
+                if pol.strategy == MaskStrategy::Keep {
+                    Value::Blob(b.to_vec())
+                } else {
+                    Value::Text(ms)
+                }
+            }
+            _ => Value::Text(ms),
+        },
     }
 }
 
@@ -708,9 +825,10 @@ fn fetch_column_values_by_rowids(
     table: &str,
     column: &str,
     rowids: &[i64],
-) -> anyhow::Result<Vec<String>> {
-    let mut vals = HashSet::new();
-    for chunk in rowids.chunks(500) {
+) -> anyhow::Result<Vec<rusqlite::types::Value>> {
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut vals = Vec::new();
+    for chunk in rowids.chunks(800) {
         let placeholders = vec!["?"; chunk.len()].join(", ");
         let sql = format!(
             "SELECT \"{}\" FROM \"{}\" WHERE rowid IN ({placeholders}) AND \"{}\" IS NOT NULL",
@@ -718,35 +836,51 @@ fn fetch_column_values_by_rowids(
             escape_ident(table),
             escape_ident(column)
         );
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
             let v = r.get_ref(0)?;
-            Ok(value_ref_to_string(v))
+            Ok(match v {
+                ValueRef::Null => None,
+                ValueRef::Integer(i) => {
+                    Some((format!("i:{i}"), rusqlite::types::Value::Integer(i)))
+                }
+                ValueRef::Real(f) => Some((format!("r:{f}"), rusqlite::types::Value::Real(f))),
+                ValueRef::Text(t) => {
+                    let s = String::from_utf8_lossy(t).to_string();
+                    Some((format!("t:{s}"), rusqlite::types::Value::Text(s)))
+                }
+                ValueRef::Blob(b) => Some((
+                    format!("b:{}", b.len()),
+                    rusqlite::types::Value::Blob(b.to_vec()),
+                )),
+            })
         })?;
         for r in rows {
-            if let Some(s) = r? {
-                vals.insert(s);
+            if let Some((dedup_key, val)) = r? {
+                if seen_keys.insert(dedup_key) {
+                    vals.push(val);
+                }
             }
         }
     }
-    Ok(vals.into_iter().collect())
+    Ok(vals)
 }
 
 fn fetch_rowids_matching_values(
     conn: &Connection,
     table: &str,
     column: &str,
-    values: &[String],
+    values: &[rusqlite::types::Value],
 ) -> anyhow::Result<Vec<i64>> {
     let mut out = Vec::new();
-    for chunk in values.chunks(400) {
+    for chunk in values.chunks(800) {
         let placeholders = vec!["?"; chunk.len()].join(", ");
         let sql = format!(
-            "SELECT rowid FROM \"{}\" WHERE CAST(\"{}\" AS TEXT) IN ({placeholders})",
+            "SELECT rowid FROM \"{}\" WHERE \"{}\" IN ({placeholders})",
             escape_ident(table),
             escape_ident(column)
         );
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| r.get::<_, i64>(0))?;
         for r in rows {
             out.push(r?);

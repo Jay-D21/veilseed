@@ -499,25 +499,24 @@ fn compute_dump_subset(
         })
         .collect();
 
-    loop {
-        let mut added = false;
-        for edge in &dump.graph.edges {
-            let Some(from_col_idx) = col_idx_map
-                .get(&edge.from_table)
-                .and_then(|m| m.get(&edge.from_column))
-                .copied()
-            else {
-                continue;
-            };
-            let Some(to_col_idx) = col_idx_map
-                .get(&edge.to_table)
-                .and_then(|m| m.get(&edge.to_column))
-                .copied()
-            else {
-                continue;
-            };
-
-            if subset.include_downstream {
+    if subset.include_downstream {
+        loop {
+            let mut added = false;
+            for edge in &dump.graph.edges {
+                let Some(from_col_idx) = col_idx_map
+                    .get(&edge.from_table)
+                    .and_then(|m| m.get(&edge.from_column))
+                    .copied()
+                else {
+                    continue;
+                };
+                let Some(to_col_idx) = col_idx_map
+                    .get(&edge.to_table)
+                    .and_then(|m| m.get(&edge.to_column))
+                    .copied()
+                else {
+                    continue;
+                };
                 let parent_vals: HashSet<String> = selected[&edge.to_table]
                     .iter()
                     .filter_map(|&ri| dump.rows[&edge.to_table][ri][to_col_idx].as_opt_string())
@@ -534,8 +533,30 @@ fn compute_dump_subset(
                     }
                 }
             }
+            if !added {
+                break;
+            }
+        }
+    }
 
-            if subset.include_upstream {
+    if subset.include_upstream {
+        loop {
+            let mut added = false;
+            for edge in &dump.graph.edges {
+                let Some(from_col_idx) = col_idx_map
+                    .get(&edge.from_table)
+                    .and_then(|m| m.get(&edge.from_column))
+                    .copied()
+                else {
+                    continue;
+                };
+                let Some(to_col_idx) = col_idx_map
+                    .get(&edge.to_table)
+                    .and_then(|m| m.get(&edge.to_column))
+                    .copied()
+                else {
+                    continue;
+                };
                 let fk_vals: HashSet<String> = selected[&edge.from_table]
                     .iter()
                     .filter_map(|&ri| dump.rows[&edge.from_table][ri][from_col_idx].as_opt_string())
@@ -552,9 +573,9 @@ fn compute_dump_subset(
                     }
                 }
             }
-        }
-        if !added {
-            break;
+            if !added {
+                break;
+            }
         }
     }
 

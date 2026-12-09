@@ -104,8 +104,24 @@ fn test_sqlite_end_to_end_demo_scan_subset_verify_and_html() {
     assert_eq!(summary.foreign_key_violations, 0);
     assert!(summary.output_rows < summary.source_rows);
 
-    // 3. Cross-table join consistency: users.email == orders.customer_email
+    // 3. Verify exact 10-user subset without fanout explosion + cross-table join consistency
     let conn = sqlite::open_readonly(&tgt_db).unwrap();
+    let user_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+        .unwrap();
+    let order_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM orders", [], |r| r.get(0))
+        .unwrap();
+    let ticket_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM support_tickets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        user_cnt, 10,
+        "exact subset root count without fanout explosion"
+    );
+    assert_eq!(order_cnt, 20, "exact 2 orders per sampled user");
+    assert_eq!(ticket_cnt, 10, "exact 1 ticket per sampled user");
+
     let mismatches: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM orders o JOIN users u ON o.user_id = u.id WHERE o.customer_email != u.email",

@@ -1,17 +1,17 @@
 pub mod generators;
 
 use crate::config::{ColumnPolicy, MaskStrategy};
-use crate::pii::{json_scan, PiiCategory};
+use crate::pii::{heuristics, validators, PiiCategory};
 use hmac::{Hmac, Mac};
 use serde_json::Value;
 use sha2::Sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Clone)]
 pub struct DeterministicMasker {
-    key: Vec<u8>,
+    base_mac: HmacSha256,
     default_email_domain: String,
 }
 
@@ -19,19 +19,21 @@ impl DeterministicMasker {
     pub fn new(key: impl AsRef<[u8]>, default_email_domain: Option<String>) -> Self {
         let raw_key = key.as_ref();
         let effective_key = if raw_key.is_empty() {
-            b"veilseed-ephemeral-default-key-change-me".to_vec()
+            b"veilseed-ephemeral-default-key-change-me"
         } else {
-            raw_key.to_vec()
+            raw_key
         };
+        let base_mac =
+            HmacSha256::new_from_slice(effective_key).expect("HMAC can take key of any size");
         Self {
-            key: effective_key,
+            base_mac,
             default_email_domain: default_email_domain
                 .unwrap_or_else(|| "example.test".to_string()),
         }
     }
 
     pub fn derive_bytes(&self, domain: &str, input: &str) -> [u8; 32] {
-        let mut mac = HmacSha256::new_from_slice(&self.key).expect("HMAC can take key of any size");
+        let mut mac = self.base_mac.clone();
         mac.update(domain.as_bytes());
         mac.update(b"\x00");
         mac.update(input.as_bytes());
@@ -140,21 +142,145 @@ impl DeterministicMasker {
         apply_paths_recursive(self, val, "$", rules);
     }
 
+    /// Single-pass zero-path-allocation recursive JSON PII scrubber.
     pub fn auto_scrub_json_value(&self, val: &mut Value) {
-        let hits = json_scan::scan_json_value(val);
-        if hits.is_empty() {
-            return;
-        }
-        let mut rules: BTreeMap<String, MaskStrategy> = BTreeMap::new();
-        for hit in hits {
-            rules.insert(hit.json_path, hit.category.recommended_strategy());
-        }
-        apply_paths_recursive(self, val, "$", &rules);
+        auto_scrub_recursive(self, val, None, 0);
     }
 
     pub fn mask_preview_category(&self, input: &str, category: PiiCategory) -> String {
         let strat = category.recommended_strategy();
         self.mask_by_strategy(input, &strat, category.as_str())
+    }
+}
+
+/// Per-run memoization cache and UNIQUE constraint collision guard.
+#[derive(Default)]
+pub struct MaskMemo {
+    cache: HashMap<(String, String), String>,
+    unique_used: HashMap<String, HashSet<String>>,
+}
+
+impl MaskMemo {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mask_cached(
+        &mut self,
+        masker: &DeterministicMasker,
+        input: &str,
+        policy: &ColumnPolicy,
+        auto_scrub_json: bool,
+        enforce_unique: bool,
+    ) -> Option<String> {
+        if !policy.json_paths.is_empty()
+            || policy.strategy == MaskStrategy::Nullify
+            || policy.strategy == MaskStrategy::Keep
+            || policy.strategy == MaskStrategy::Redact
+            || input.is_empty()
+        {
+            return masker.mask_value(input, policy, auto_scrub_json);
+        }
+
+        // Only cache deterministic strategies without row-varying side options unless parameters are standard
+        let domain_key = policy
+            .domain
+            .as_deref()
+            .unwrap_or_else(|| policy.strategy.as_str());
+        let cache_domain = format!(
+            "{}:{}:{}:{}",
+            domain_key,
+            policy.strategy.as_str(),
+            policy.preserve_domain.unwrap_or(false),
+            policy.shift_days.unwrap_or(90)
+        );
+
+        let key_pair = (cache_domain.clone(), input.to_string());
+        if let Some(hit) = self.cache.get(&key_pair) {
+            return Some(hit.clone());
+        }
+
+        let mut masked = masker.mask_value(input, policy, auto_scrub_json)?;
+        if enforce_unique {
+            let used = self.unique_used.entry(cache_domain).or_default();
+            if !used.insert(masked.clone()) {
+                let mut attempt = 1usize;
+                loop {
+                    let salted = format!("{input}\x01{attempt}");
+                    let candidate = masker.mask_value(&salted, policy, false)?;
+                    if used.insert(candidate.clone()) {
+                        masked = candidate;
+                        break;
+                    }
+                    attempt += 1;
+                    if attempt > 64 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if self.cache.len() < 200_000 {
+            self.cache.insert(key_pair, masked.clone());
+        }
+        Some(masked)
+    }
+}
+
+fn auto_scrub_recursive(
+    masker: &DeterministicMasker,
+    val: &mut Value,
+    key_hint: Option<&str>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                auto_scrub_recursive(masker, v, Some(k.as_str()), depth + 1);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                auto_scrub_recursive(masker, item, key_hint, depth + 1);
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let hint_cat = key_hint
+                .and_then(heuristics::classify_column_name)
+                .map(|h| h.0);
+            if let Some((cat, _)) = validators::classify_value(trimmed, hint_cat) {
+                let strat = cat.recommended_strategy();
+                *s = masker.mask_by_strategy(trimmed, &strat, cat.as_str());
+            }
+        }
+        Value::Number(n) => {
+            let hint_cat = key_hint
+                .and_then(heuristics::classify_column_name)
+                .map(|h| h.0);
+            if matches!(
+                hint_cat,
+                Some(PiiCategory::GeoCoordinate | PiiCategory::PostalCode)
+            ) {
+                let cat = hint_cat.unwrap();
+                let strat = cat.recommended_strategy();
+                let masked = masker.mask_by_strategy(&n.to_string(), &strat, cat.as_str());
+                if let Ok(i) = masked.parse::<i64>() {
+                    *val = Value::Number(i.into());
+                } else if let Ok(f) = masked.parse::<f64>() {
+                    if let Some(num) = serde_json::Number::from_f64(f) {
+                        *val = Value::Number(num);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 

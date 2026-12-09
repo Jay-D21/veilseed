@@ -525,15 +525,15 @@ pub fn run_directory(
             })
             .collect();
 
-        loop {
-            let mut added = false;
-            for edge in &edges {
-                if !datasets.contains_key(&edge.from_table)
-                    || !datasets.contains_key(&edge.to_table)
-                {
-                    continue;
-                }
-                if sub.include_downstream {
+        if sub.include_downstream {
+            loop {
+                let mut added = false;
+                for edge in &edges {
+                    if !datasets.contains_key(&edge.from_table)
+                        || !datasets.contains_key(&edge.to_table)
+                    {
+                        continue;
+                    }
                     let pvals: HashSet<String> = selected[&edge.to_table]
                         .iter()
                         .filter_map(|&ri| {
@@ -552,7 +552,21 @@ pub fn run_directory(
                         }
                     }
                 }
-                if sub.include_upstream {
+                if !added {
+                    break;
+                }
+            }
+        }
+
+        if sub.include_upstream {
+            loop {
+                let mut added = false;
+                for edge in &edges {
+                    if !datasets.contains_key(&edge.from_table)
+                        || !datasets.contains_key(&edge.to_table)
+                    {
+                        continue;
+                    }
                     let fvals: HashSet<String> = selected[&edge.from_table]
                         .iter()
                         .filter_map(|&ri| {
@@ -571,9 +585,9 @@ pub fn run_directory(
                         }
                     }
                 }
-            }
-            if !added {
-                break;
+                if !added {
+                    break;
+                }
             }
         }
 

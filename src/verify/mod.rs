@@ -3,6 +3,7 @@ pub mod html_report;
 use crate::engines::{detect_format, scan_path, sqldump, sqlite, tabular, DataFormat};
 use crate::graph::SchemaGraph;
 use crate::pii::{json_scan, redact_preview, PiiCategory, PiiScanner, ScanReport};
+use aho_corasick::AhoCorasick;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
@@ -407,6 +408,15 @@ fn search_canaries_in_target(
     if canaries.is_empty() {
         return Ok(Vec::new());
     }
+    let ac = AhoCorasick::new(canaries.iter().map(|(_, _, c)| c.as_str()))?;
+    search_canaries_with_ac(target, canaries, &ac)
+}
+
+fn search_canaries_with_ac(
+    target: &Path,
+    canaries: &[(String, String, String)],
+    ac: &AhoCorasick,
+) -> anyhow::Result<Vec<CanaryLeak>> {
     let mut leaks = Vec::new();
     let fmt = detect_format(target)?;
 
@@ -446,15 +456,14 @@ fn search_canaries_in_target(
                                     matched_in_target_table: tbl.clone(),
                                 });
                             } else if t.starts_with('{') || t.starts_with('[') {
-                                for (st, sc, c) in canaries {
-                                    if t.contains(c.as_str()) {
-                                        leaks.push(CanaryLeak {
-                                            table: st.clone(),
-                                            column: sc.clone(),
-                                            redacted_canary: redact_preview(c),
-                                            matched_in_target_table: tbl.clone(),
-                                        });
-                                    }
+                                for m in ac.find_iter(t) {
+                                    let (st, sc, c) = &canaries[m.pattern().as_usize()];
+                                    leaks.push(CanaryLeak {
+                                        table: st.clone(),
+                                        column: sc.clone(),
+                                        redacted_canary: redact_preview(c),
+                                        matched_in_target_table: tbl.clone(),
+                                    });
                                 }
                             }
                         }
@@ -482,16 +491,15 @@ fn search_canaries_in_target(
                                     redacted_canary: redact_preview(t),
                                     matched_in_target_table: tbl.clone(),
                                 });
-                            } else if t.starts_with('{') {
-                                for (st, sc, c) in canaries {
-                                    if t.contains(c.as_str()) {
-                                        leaks.push(CanaryLeak {
-                                            table: st.clone(),
-                                            column: sc.clone(),
-                                            redacted_canary: redact_preview(c),
-                                            matched_in_target_table: tbl.clone(),
-                                        });
-                                    }
+                            } else if t.starts_with('{') || t.starts_with('[') {
+                                for m in ac.find_iter(t) {
+                                    let (st, sc, c) = &canaries[m.pattern().as_usize()];
+                                    leaks.push(CanaryLeak {
+                                        table: st.clone(),
+                                        column: sc.clone(),
+                                        redacted_canary: redact_preview(c),
+                                        matched_in_target_table: tbl.clone(),
+                                    });
                                 }
                             }
                         }
@@ -500,16 +508,21 @@ fn search_canaries_in_target(
             }
         }
         DataFormat::Csv | DataFormat::Tsv | DataFormat::Jsonl => {
-            let content = std::fs::read_to_string(target)?;
+            let file = File::open(target)?;
             let tbl = tabular::table_name_from_path(target);
-            for (st, sc, c) in canaries {
-                if content.contains(c.as_str()) {
-                    leaks.push(CanaryLeak {
-                        table: st.clone(),
-                        column: sc.clone(),
-                        redacted_canary: redact_preview(c),
-                        matched_in_target_table: tbl.clone(),
-                    });
+            let mut reported: HashSet<usize> = HashSet::new();
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                for m in ac.find_iter(&line) {
+                    let pid = m.pattern().as_usize();
+                    if reported.insert(pid) {
+                        let (st, sc, c) = &canaries[pid];
+                        leaks.push(CanaryLeak {
+                            table: st.clone(),
+                            column: sc.clone(),
+                            redacted_canary: redact_preview(c),
+                            matched_in_target_table: tbl.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -522,7 +535,7 @@ fn search_canaries_in_target(
                 if entry.file_type().is_file() {
                     if let Ok(fmt_inner) = detect_format(entry.path()) {
                         if fmt_inner != DataFormat::Directory {
-                            leaks.extend(search_canaries_in_target(entry.path(), canaries)?);
+                            leaks.extend(search_canaries_with_ac(entry.path(), canaries, ac)?);
                         }
                     }
                 }

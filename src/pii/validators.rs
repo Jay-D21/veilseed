@@ -1,24 +1,12 @@
 use crate::pii::PiiCategory;
 use regex::Regex;
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::sync::OnceLock;
 
 fn email_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}$").unwrap())
-}
-
-fn ssn_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(\d{3})-(\d{2})-(\d{4})$").unwrap())
-}
-
-fn ipv4_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$")
-            .unwrap()
-    })
 }
 
 fn dob_re() -> &'static Regex {
@@ -30,56 +18,62 @@ fn dob_re() -> &'static Regex {
 
 pub fn is_valid_email(s: &str) -> bool {
     let trimmed = s.trim();
-    trimmed.len() <= 254 && email_re().is_match(trimmed)
+    let b = trimmed.as_bytes();
+    b.len() >= 5
+        && b.len() <= 254
+        && b.contains(&b'@')
+        && b.contains(&b'.')
+        && email_re().is_match(trimmed)
 }
 
 pub fn is_valid_ssn(s: &str) -> bool {
-    let trimmed = s.trim();
-    if let Some(caps) = ssn_re().captures(trimmed) {
-        let area: u32 = caps[1].parse().unwrap_or(0);
-        let group: u32 = caps[2].parse().unwrap_or(0);
-        let serial: u32 = caps[3].parse().unwrap_or(0);
-        if area == 0 || area == 666 || area >= 900 || group == 0 || serial == 0 {
-            return false;
-        }
-        return true;
+    let b = s.trim().as_bytes();
+    if b.len() != 11 || b[3] != b'-' || b[6] != b'-' {
+        return false;
     }
-    false
+    if !b[0..3].iter().all(u8::is_ascii_digit)
+        || !b[4..6].iter().all(u8::is_ascii_digit)
+        || !b[7..11].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let area = (b[0] - b'0') as u32 * 100 + (b[1] - b'0') as u32 * 10 + (b[2] - b'0') as u32;
+    let group = (b[4] - b'0') as u32 * 10 + (b[5] - b'0') as u32;
+    let serial = (b[7] - b'0') as u32 * 1000
+        + (b[8] - b'0') as u32 * 100
+        + (b[9] - b'0') as u32 * 10
+        + (b[10] - b'0') as u32;
+    area != 0 && area != 666 && area < 900 && group != 0 && serial != 0
 }
 
 /// Validates credit card numbers using Luhn checksum and known length/prefix bounds.
 pub fn is_valid_luhn_cc(s: &str) -> bool {
     let trimmed = s.trim();
-    // Reject obvious timestamps, decimals, or non-card strings
-    if trimmed.contains('@') || trimmed.contains('.') || trimmed.starts_with('+') {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 13 || bytes.len() > 26 || !bytes[0].is_ascii_digit() {
         return false;
     }
-    let digits: Vec<u32> = trimmed
-        .chars()
-        .filter(|c| c.is_ascii_digit())
-        .filter_map(|c| c.to_digit(10))
-        .collect();
-
-    if !(13..=19).contains(&digits.len()) {
+    let mut digits = [0u32; 19];
+    let mut count = 0usize;
+    for &b in bytes {
+        if b.is_ascii_digit() {
+            if count >= 19 {
+                return false;
+            }
+            digits[count] = (b - b'0') as u32;
+            count += 1;
+        } else if b != b' ' && b != b'-' {
+            return false;
+        }
+    }
+    if !(13..=19).contains(&count) {
         return false;
     }
-    // Verify only digits, spaces, or dashes appear
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_digit() || c == ' ' || c == '-')
-    {
+    let slice = &digits[..count];
+    if !matches!(slice[0], 2..=6) || slice.iter().all(|&d| d == slice[0]) {
         return false;
     }
-    // Check common IIN starting digits (Visa=4, MC=5/2, Amex=3, Discover=6)
-    if !matches!(digits[0], 2..=6) {
-        return false;
-    }
-    // Reject all-same digits (e.g. 4444444444444)
-    if digits.iter().all(|&d| d == digits[0]) {
-        return false;
-    }
-
-    luhn_checksum(&digits) == 0
+    luhn_checksum(slice) == 0
 }
 
 pub fn luhn_checksum(digits: &[u32]) -> u32 {
@@ -99,41 +93,42 @@ pub fn luhn_checksum(digits: &[u32]) -> u32 {
     sum % 10
 }
 
-/// Validates IBAN structure + ISO 7064 MOD-97-10 checksum.
+/// Validates IBAN structure + ISO 7064 MOD-97-10 checksum (zero heap allocations).
 pub fn is_valid_iban(s: &str) -> bool {
-    let clean: String = s
-        .trim()
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect::<String>()
-        .to_ascii_uppercase();
-
-    if !(15..=34).contains(&clean.len()) {
-        return false;
-    }
-    let bytes = clean.as_bytes();
-    if !bytes[0].is_ascii_alphabetic()
-        || !bytes[1].is_ascii_alphabetic()
-        || !bytes[2].is_ascii_digit()
-        || !bytes[3].is_ascii_digit()
+    let trimmed = s.trim();
+    let raw_bytes = trimmed.as_bytes();
+    if raw_bytes.len() < 15
+        || !raw_bytes[0].is_ascii_alphabetic()
+        || !raw_bytes[1].is_ascii_alphabetic()
+        || !raw_bytes[2].is_ascii_digit()
+        || !raw_bytes[3].is_ascii_digit()
     {
         return false;
     }
-    if !clean.chars().all(|c| c.is_ascii_alphanumeric()) {
+
+    let mut buf = [0u8; 34];
+    let mut len = 0usize;
+    for &b in raw_bytes {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if !b.is_ascii_alphanumeric() || len >= 34 {
+            return false;
+        }
+        buf[len] = b.to_ascii_uppercase();
+        len += 1;
+    }
+    if !(15..=34).contains(&len) {
         return false;
     }
 
-    // Move first 4 chars to the end
-    let rearranged = format!("{}{}", &clean[4..], &clean[..4]);
     let mut rem: u32 = 0;
-    for ch in rearranged.chars() {
-        if let Some(d) = ch.to_digit(10) {
-            rem = (rem * 10 + d) % 97;
-        } else if ch.is_ascii_uppercase() {
-            let val = (ch as u32) - ('A' as u32) + 10;
-            rem = (rem * 100 + val) % 97;
+    for &b in buf[4..len].iter().chain(buf[..4].iter()) {
+        if b.is_ascii_digit() {
+            rem = (rem * 10 + (b - b'0') as u32) % 97;
         } else {
-            return false;
+            let val = (b - b'A') as u32 + 10;
+            rem = (rem * 100 + val) % 97;
         }
     }
     rem == 1
@@ -161,6 +156,10 @@ pub fn is_valid_date_or_dob(s: &str) -> bool {
 
 pub fn is_valid_phone(s: &str) -> bool {
     let trimmed = s.trim();
+    let b = trimmed.as_bytes();
+    if b.len() < 7 || b.len() > 26 || !(b[0].is_ascii_digit() || b[0] == b'+' || b[0] == b'(') {
+        return false;
+    }
     if trimmed.contains('@') || (trimmed.contains('.') && !trimmed.starts_with('+')) {
         return false;
     }
@@ -168,25 +167,25 @@ pub fn is_valid_phone(s: &str) -> bool {
     if date_like_re().is_match(trimmed) || uuid_re().is_match(trimmed) {
         return false;
     }
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | ' ' | '.'))
-    {
-        return false;
+    let mut has_phone_format = false;
+    let mut digit_count = 0usize;
+    for &ch in b {
+        if ch.is_ascii_digit() {
+            digit_count += 1;
+        } else if matches!(ch, b'+' | b'-' | b'(' | b')' | b' ') {
+            has_phone_format = true;
+        } else if ch != b'.' {
+            return false;
+        }
     }
-    // Require formatting indicators (+, parens, spaces, or dashes) to avoid flagging arbitrary IDs
-    let has_phone_format = trimmed.starts_with('+')
-        || trimmed.contains('(')
-        || trimmed.contains('-')
-        || trimmed.contains(' ');
-    let digit_count = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
     has_phone_format && (7..=15).contains(&digit_count)
 }
 
 pub fn is_valid_ip(s: &str) -> bool {
     let trimmed = s.trim();
-    if ipv4_re().is_match(trimmed) {
-        return true;
+    let b = trimmed.as_bytes();
+    if b.len() >= 7 && b.len() <= 15 && b[0].is_ascii_digit() && trimmed.contains('.') {
+        return trimmed.parse::<Ipv4Addr>().is_ok();
     }
     trimmed.contains(':') && trimmed.parse::<std::net::Ipv6Addr>().is_ok()
 }
@@ -217,21 +216,25 @@ fn decode_b64url(input: &str) -> Option<Vec<u8>> {
 
 pub fn is_valid_jwt(s: &str) -> bool {
     let trimmed = s.trim();
-    let parts: Vec<&str> = trimmed.split('.').collect();
-    if parts.len() != 3 {
+    if trimmed.len() < 26 || !trimmed.starts_with("eyJ") {
         return false;
     }
-    if parts.iter().any(|p| p.len() < 8) {
+    let mut iter = trimmed.split('.');
+    let (Some(p0), Some(p1), Some(p2), None) = (iter.next(), iter.next(), iter.next(), iter.next())
+    else {
+        return false;
+    };
+    if p0.len() < 8 || p1.len() < 8 || p2.len() < 8 {
         return false;
     }
     let valid_b64url = |p: &str| {
-        p.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        p.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
     };
-    if !parts.iter().all(|p| valid_b64url(p)) {
+    if !valid_b64url(p0) || !valid_b64url(p1) || !valid_b64url(p2) {
         return false;
     }
-    if let Some(hdr_bytes) = decode_b64url(parts[0]) {
+    if let Some(hdr_bytes) = decode_b64url(p0) {
         if let Ok(hdr_str) = std::str::from_utf8(&hdr_bytes) {
             if let Ok(serde_json::Value::Object(map)) =
                 serde_json::from_str::<serde_json::Value>(hdr_str)
@@ -246,6 +249,18 @@ pub fn is_valid_jwt(s: &str) -> bool {
 pub fn shannon_entropy(s: &str) -> f64 {
     if s.is_empty() {
         return 0.0;
+    }
+    if s.is_ascii() {
+        let mut counts = [0usize; 128];
+        let bytes = s.as_bytes();
+        for &b in bytes {
+            counts[b as usize] += 1;
+        }
+        let len = bytes.len() as f64;
+        return counts.iter().filter(|&&c| c > 0).fold(0.0, |acc, &cnt| {
+            let p = cnt as f64 / len;
+            acc - p * p.log2()
+        });
     }
     let mut counts: HashMap<char, usize> = HashMap::new();
     let mut total = 0usize;
