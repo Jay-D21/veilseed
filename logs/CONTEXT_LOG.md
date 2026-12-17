@@ -1,7 +1,7 @@
 # VeilSeed — Persistent Engineering Context Log
 
 ## Current Status
-- **Phase:** Phase 4 Complete → Moving to Phase 5 (Open-Source Documentation, Community Kit & `v1.0.0` Release)
+- **Phase:** Phase 5 Complete (`v1.0.0` Open-Source Release Ready) → Moving to Phase 6 (Handoff)
 - **Repository:** `https://github.com/Jay-D21/veilseed`
 - **Target Stack:** Rust (`stable-x86_64-pc-windows-gnu`, edition 2021) with bundled SQLite (`rusqlite 0.32` / SQLite `3.46.0`)
 
@@ -31,7 +31,8 @@
 1. **Iteration 1 (Commit `62d155d`):** Two-phase FK frontier closure eliminating fanout explosion, Aho-Corasick multi-pattern canary verification, `MaskMemo` + `UNIQUE` collision guard, RFC 6598/5737 safe IPv4 synthesis.
 2. **Iteration 2 (Phase 4 Completion):** Zero-alloc FNV-1a `MaskMemo` + SQLite non-JSON fast-path, PostgreSQL `COPY ... FROM stdin` dump parser & `public.` schema support, `[[custom_rules]]` regex engine, CLI `--mask` / `--seed` / `graph` (`dot`/`mermaid`/`json`) / `verify --strict`, `NumericFidelity` mean drift auditing, end-to-end CLI binary tests (`tests/cli_tests.rs`), adversarial cycle/Unicode/corrupt-JSON tests, and 100k-row release benchmark (`455 ms` internal / `~220k rows/s`).
 
-## Next Steps (Phase 5)
-1. Author flagship `README.md` and `launch_kit/ANNOUNCEMENTS.md`.
-2. Package distributable release archive & create tagged GitHub Release `v1.0.0`.
-3. Update `oss_factory_state.json` to `AWAITING_USER_APPROVAL` and present final report.
+## Phase 5 Release Artifacts Completed
+1. Flagship `README.md` with badges, problem statement, Mermaid architecture diagram, quickstart, CLI/TOML/MCP docs, and verified 100k-row benchmarks.
+2. `launch_kit/ANNOUNCEMENTS.md` for Show HN, Reddit, Product Hunt, and X/LinkedIn.
+3. GitHub CI workflow (`.github/workflows/ci.yml`), MIT `LICENSE`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/`.
+4. Packaged release artifacts (`veilseed-v1.0.0-x86_64-pc-windows-gnu.zip` and `veilseed-1.0.0.crate`) attached to tagged GitHub Release `v1.0.0`.
