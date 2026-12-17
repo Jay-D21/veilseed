@@ -157,6 +157,29 @@ impl SchemaGraph {
         }
         out
     }
+
+    pub fn to_dot(&self) -> String {
+        let mut out = String::from(
+            "digraph VeilSeedSchema {\n  rankdir=LR;\n  node [shape=box, style=rounded];\n",
+        );
+        for (name, schema) in &self.tables {
+            out.push_str(&format!(
+                "  \"{}\" [label=\"{}\\n({} rows, {} cols)\"];\n",
+                name,
+                name,
+                schema.row_count,
+                schema.columns.len()
+            ));
+        }
+        for edge in &self.edges {
+            out.push_str(&format!(
+                "  \"{}\" -> \"{}\" [label=\"{} -> {}\"];\n",
+                edge.from_table, edge.to_table, edge.from_column, edge.to_column
+            ));
+        }
+        out.push_str("}\n");
+        out
+    }
 }
 
 /// Deterministic seeded SplitMix64 index sampler shared across SQLite, SQL dump, CSV, and JSONL.

@@ -1,8 +1,9 @@
 pub mod generators;
 
-use crate::config::{ColumnPolicy, MaskStrategy};
-use crate::pii::{heuristics, validators, PiiCategory};
+use crate::config::{ColumnPolicy, CustomRule, MaskStrategy};
+use crate::pii::{heuristics, validators, CompiledCustomRule, PiiCategory};
 use hmac::{Hmac, Mac};
+use regex::Regex;
 use serde_json::Value;
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -13,6 +14,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub struct DeterministicMasker {
     base_mac: HmacSha256,
     default_email_domain: String,
+    custom_rules: Vec<CompiledCustomRule>,
 }
 
 impl DeterministicMasker {
@@ -29,7 +31,22 @@ impl DeterministicMasker {
             base_mac,
             default_email_domain: default_email_domain
                 .unwrap_or_else(|| "example.test".to_string()),
+            custom_rules: Vec::new(),
         }
+    }
+
+    pub fn with_custom_rules(mut self, rules: &[CustomRule]) -> anyhow::Result<Self> {
+        self.custom_rules.clear();
+        for r in rules {
+            self.custom_rules.push(CompiledCustomRule {
+                name: r.name.clone(),
+                regex: Regex::new(&r.pattern)?,
+                severity: r.severity.to_ascii_uppercase(),
+                strategy: r.strategy.clone(),
+                domain: r.domain.clone(),
+            });
+        }
+        Ok(self)
     }
 
     pub fn derive_bytes(&self, domain: &str, input: &str) -> [u8; 32] {
@@ -154,10 +171,34 @@ impl DeterministicMasker {
 }
 
 /// Per-run memoization cache and UNIQUE constraint collision guard.
+/// Keyed by a 64-bit domain signature to avoid per-cell String allocations on cache hits.
 #[derive(Default)]
 pub struct MaskMemo {
-    cache: HashMap<(String, String), String>,
-    unique_used: HashMap<String, HashSet<String>>,
+    cache: HashMap<u64, HashMap<String, String>>,
+    cached_entries: usize,
+    unique_used: HashMap<u64, HashSet<String>>,
+}
+
+fn fnv1a_policy_sig(policy: &ColumnPolicy) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    let domain_key = policy
+        .domain
+        .as_deref()
+        .unwrap_or_else(|| policy.strategy.as_str());
+    mix(domain_key.as_bytes());
+    mix(policy.strategy.as_str().as_bytes());
+    mix(&[policy.preserve_domain.unwrap_or(false) as u8]);
+    mix(&policy.shift_days.unwrap_or(90).to_le_bytes());
+    mix(&policy.noise_pct.unwrap_or(0.15).to_bits().to_le_bytes());
+    h
 }
 
 impl MaskMemo {
@@ -182,27 +223,16 @@ impl MaskMemo {
             return masker.mask_value(input, policy, auto_scrub_json);
         }
 
-        // Only cache deterministic strategies without row-varying side options unless parameters are standard
-        let domain_key = policy
-            .domain
-            .as_deref()
-            .unwrap_or_else(|| policy.strategy.as_str());
-        let cache_domain = format!(
-            "{}:{}:{}:{}",
-            domain_key,
-            policy.strategy.as_str(),
-            policy.preserve_domain.unwrap_or(false),
-            policy.shift_days.unwrap_or(90)
-        );
-
-        let key_pair = (cache_domain.clone(), input.to_string());
-        if let Some(hit) = self.cache.get(&key_pair) {
-            return Some(hit.clone());
+        let sig = fnv1a_policy_sig(policy);
+        if let Some(bucket) = self.cache.get(&sig) {
+            if let Some(hit) = bucket.get(input) {
+                return Some(hit.clone());
+            }
         }
 
         let mut masked = masker.mask_value(input, policy, auto_scrub_json)?;
         if enforce_unique {
-            let used = self.unique_used.entry(cache_domain).or_default();
+            let used = self.unique_used.entry(sig).or_default();
             if !used.insert(masked.clone()) {
                 let mut attempt = 1usize;
                 loop {
@@ -220,8 +250,12 @@ impl MaskMemo {
             }
         }
 
-        if self.cache.len() < 200_000 {
-            self.cache.insert(key_pair, masked.clone());
+        if self.cached_entries < 200_000 {
+            self.cache
+                .entry(sig)
+                .or_default()
+                .insert(input.to_string(), masked.clone());
+            self.cached_entries += 1;
         }
         Some(masked)
     }
@@ -258,6 +292,14 @@ fn auto_scrub_recursive(
             if let Some((cat, _)) = validators::classify_value(trimmed, hint_cat) {
                 let strat = cat.recommended_strategy();
                 *s = masker.mask_by_strategy(trimmed, &strat, cat.as_str());
+                return;
+            }
+            for rule in &masker.custom_rules {
+                if rule.regex.is_match(trimmed) {
+                    let dom = rule.domain.as_deref().unwrap_or(&rule.name);
+                    *s = masker.mask_by_strategy(trimmed, &rule.strategy, dom);
+                    return;
+                }
             }
         }
         Value::Number(n) => {

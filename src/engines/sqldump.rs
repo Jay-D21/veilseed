@@ -46,112 +46,152 @@ pub struct ParsedDump {
     pub rows: BTreeMap<String, Vec<Vec<SqlVal>>>,
 }
 
-/// Splits a SQL script into top-level statements respecting quotes and comments.
+enum SqlItem {
+    Statement(String),
+    CopyBlock { header: String, data: String },
+}
+
+fn is_copy_from_stdin(stmt: &str) -> bool {
+    let up = stmt.trim().to_ascii_uppercase();
+    up.starts_with("COPY ") && up.ends_with("FROM STDIN")
+}
+
+/// Splits a SQL script into top-level statements and PostgreSQL `COPY ... FROM stdin` blocks
+/// without allocating a full `Vec<char>` copy of the input.
 pub fn split_sql_statements(sql: &str) -> Vec<String> {
-    let mut stmts = Vec::new();
+    split_sql_items(sql)
+        .into_iter()
+        .map(|item| match item {
+            SqlItem::Statement(s) => s,
+            SqlItem::CopyBlock { header, .. } => header,
+        })
+        .collect()
+}
+
+fn split_sql_items(sql: &str) -> Vec<SqlItem> {
+    let mut items = Vec::new();
     let mut cur = String::new();
-    let chars: Vec<char> = sql.chars().collect();
-    let mut i = 0usize;
+    let mut chars = sql.char_indices().peekable();
     let mut in_single = false;
     let mut in_double = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
 
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
+    while let Some((idx, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, nc)| nc);
 
         if in_line_comment {
             if c == '\n' {
                 in_line_comment = false;
                 cur.push(c);
             }
-            i += 1;
             continue;
         }
         if in_block_comment {
             if c == '*' && next == Some('/') {
+                chars.next();
                 in_block_comment = false;
-                i += 2;
-            } else {
-                i += 1;
             }
             continue;
         }
 
         if !in_single && !in_double {
             if c == '-' && next == Some('-') {
+                chars.next();
                 in_line_comment = true;
-                i += 2;
                 continue;
             }
             if c == '/' && next == Some('*') {
+                chars.next();
                 in_block_comment = true;
-                i += 2;
                 continue;
             }
             if c == '\'' {
                 in_single = true;
                 cur.push(c);
-                i += 1;
                 continue;
             }
             if c == '"' {
                 in_double = true;
                 cur.push(c);
-                i += 1;
                 continue;
             }
             if c == ';' {
-                let trimmed = cur.trim();
-                if !trimmed.is_empty() {
-                    stmts.push(trimmed.to_string());
-                }
+                let trimmed = cur.trim().to_string();
                 cur.clear();
-                i += 1;
+                if !trimmed.is_empty() {
+                    if is_copy_from_stdin(&trimmed) {
+                        // Advance to end of current line, then capture lines until `\.`
+                        while let Some(&(_, nc)) = chars.peek() {
+                            chars.next();
+                            if nc == '\n' {
+                                break;
+                            }
+                        }
+                        let data_start = chars.peek().map(|&(i, _)| i).unwrap_or(sql.len());
+                        let rest = &sql[data_start..];
+                        let mut consumed = 0usize;
+                        let mut data = String::new();
+                        for line in rest.split_inclusive('\n') {
+                            consumed += line.len();
+                            let line_no_eol = line.trim_end_matches(&['\r', '\n'][..]);
+                            if line_no_eol == "\\." {
+                                break;
+                            }
+                            data.push_str(line);
+                        }
+                        let resume_at = data_start + consumed;
+                        while let Some(&(ci, _)) = chars.peek() {
+                            if ci < resume_at {
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        items.push(SqlItem::CopyBlock {
+                            header: trimmed,
+                            data,
+                        });
+                    } else {
+                        items.push(SqlItem::Statement(trimmed));
+                    }
+                }
+                let _ = idx;
                 continue;
             }
             cur.push(c);
-            i += 1;
         } else if in_single {
             cur.push(c);
             if c == '\'' {
                 if next == Some('\'') {
+                    chars.next();
                     cur.push('\'');
-                    i += 2;
-                    continue;
                 } else {
                     in_single = false;
                 }
             } else if c == '\\' {
-                if let Some(nc) = next {
+                if let Some((_, nc)) = chars.next() {
                     cur.push(nc);
-                    i += 2;
-                    continue;
                 }
             }
-            i += 1;
         } else {
-            // in_double
             cur.push(c);
             if c == '"' {
                 if next == Some('"') {
+                    chars.next();
                     cur.push('"');
-                    i += 2;
-                    continue;
                 } else {
                     in_double = false;
                 }
             }
-            i += 1;
         }
     }
 
     let trimmed = cur.trim();
     if !trimmed.is_empty() {
-        stmts.push(trimmed.to_string());
+        items.push(SqlItem::Statement(trimmed.to_string()));
     }
-    stmts
+    items
 }
 
 fn clean_ident(s: &str) -> String {
@@ -220,11 +260,13 @@ fn extract_create_table_parts(stmt: &str) -> Option<(String, String)> {
 pub fn parse_sqldump(path: &Path) -> anyhow::Result<ParsedDump> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("Failed to read SQL dump '{}'", path.display()))?;
-    let stmts = split_sql_statements(&raw);
+    let items = split_sql_items(&raw);
 
     let insert_re = Regex::new(
         r#"(?is)^INSERT\s+(?:OR\s+\w+\s+)?INTO\s+([^\s(]+)\s*(?:\(([^)]+)\))?\s*VALUES\s*(.+)$"#,
     )?;
+    let copy_re =
+        Regex::new(r#"(?is)^COPY\s+(?:ONLY\s+)?([^\s(]+)\s*(?:\(([^)]+)\))?\s+FROM\s+stdin$"#)?;
     let fk_table_re = Regex::new(
         r#"(?is)FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+([^\s(]+)\s*(?:\(([^)]+)\))?"#,
     )?;
@@ -240,7 +282,50 @@ pub fn parse_sqldump(path: &Path) -> anyhow::Result<ParsedDump> {
         rows: BTreeMap::new(),
     };
 
-    for stmt in stmts {
+    for item in items {
+        let stmt = match item {
+            SqlItem::CopyBlock { header, data } => {
+                if let Some(caps) = copy_re.captures(&header) {
+                    let tbl = clean_ident(&caps[1]);
+                    let copy_cols: Option<Vec<String>> = caps.get(2).map(|m| {
+                        split_top_level_commas(m.as_str())
+                            .into_iter()
+                            .map(|c| clean_ident(&c))
+                            .collect()
+                    });
+                    let schema_cols: Vec<String> = dump
+                        .graph
+                        .tables
+                        .get(&tbl)
+                        .map(|s| s.columns.iter().map(|c| c.name.clone()).collect())
+                        .unwrap_or_default();
+                    let table_rows = dump.rows.entry(tbl.clone()).or_default();
+                    for line in data.lines() {
+                        let line = line.trim_end_matches('\r');
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let tuple: Vec<SqlVal> =
+                            line.split('\t').map(parse_pg_copy_field).collect();
+                        if let (Some(ccols), false) = (&copy_cols, schema_cols.is_empty()) {
+                            let mut aligned = vec![SqlVal::Null; schema_cols.len()];
+                            for (idx, cc) in ccols.iter().enumerate() {
+                                if let Some(pos) = schema_cols.iter().position(|sc| sc == cc) {
+                                    if let Some(v) = tuple.get(idx) {
+                                        aligned[pos] = v.clone();
+                                    }
+                                }
+                            }
+                            table_rows.push(aligned);
+                        } else {
+                            table_rows.push(tuple);
+                        }
+                    }
+                }
+                continue;
+            }
+            SqlItem::Statement(s) => s,
+        };
         let upper = stmt.trim_start().to_ascii_uppercase();
         if upper.starts_with("BEGIN")
             || upper.starts_with("COMMIT")
@@ -697,6 +782,7 @@ pub fn run_sqldump(
 
         let allow = subset_map.as_ref().and_then(|m| m.get(tbl));
         let mut out_tbl_rows = Vec::new();
+        let mut batch_tuples: Vec<String> = Vec::with_capacity(200);
         for (ri, row) in rows.iter().enumerate() {
             if let Some(a) = allow {
                 if !a.contains(&ri) {
@@ -713,13 +799,24 @@ pub fn run_sqldump(
                 .collect();
             let vals_sql: Vec<String> = masked_vals.iter().map(|v| v.to_sql_literal()).collect();
             out_tbl_rows.push(masked_vals);
+            batch_tuples.push(format!("({})", vals_sql.join(", ")));
+            total_out_rows += 1;
 
+            if batch_tuples.len() >= 200 {
+                writeln!(
+                    w,
+                    "INSERT INTO \"{tbl}\" ({cols_sql}) VALUES {};",
+                    batch_tuples.join(", ")
+                )?;
+                batch_tuples.clear();
+            }
+        }
+        if !batch_tuples.is_empty() {
             writeln!(
                 w,
-                "INSERT INTO \"{tbl}\" ({cols_sql}) VALUES ({});",
-                vals_sql.join(", ")
+                "INSERT INTO \"{tbl}\" ({cols_sql}) VALUES {};",
+                batch_tuples.join(", ")
             )?;
-            total_out_rows += 1;
         }
         filtered_rows.insert(tbl.clone(), out_tbl_rows);
     }
@@ -1061,6 +1158,43 @@ fn parse_values_tuples(values_str: &str) -> anyhow::Result<Vec<Vec<SqlVal>>> {
     }
 
     Ok(tuples)
+}
+
+fn parse_pg_copy_field(raw: &str) -> SqlVal {
+    if raw == "\\N" {
+        return SqlVal::Null;
+    }
+    let mut unescaped = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => unescaped.push('\t'),
+                Some('n') => unescaped.push('\n'),
+                Some('r') => unescaped.push('\r'),
+                Some('b') => unescaped.push('\x08'),
+                Some('f') => unescaped.push('\x0c'),
+                Some('\\') => unescaped.push('\\'),
+                Some(other) => unescaped.push(other),
+                None => unescaped.push('\\'),
+            }
+        } else {
+            unescaped.push(c);
+        }
+    }
+    let is_leading_zero_code =
+        unescaped.len() > 1 && unescaped.starts_with('0') && !unescaped.starts_with("0.");
+    if !unescaped.is_empty()
+        && !is_leading_zero_code
+        && (unescaped.parse::<i64>().is_ok()
+            || unescaped.parse::<f64>().is_ok_and(|f| f.is_finite())
+            || unescaped.eq_ignore_ascii_case("true")
+            || unescaped.eq_ignore_ascii_case("false"))
+    {
+        SqlVal::Raw(unescaped)
+    } else {
+        SqlVal::Quoted(unescaped)
+    }
 }
 
 fn parse_sql_literal(raw: &str) -> SqlVal {

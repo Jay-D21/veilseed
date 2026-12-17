@@ -436,97 +436,93 @@ pub fn run_sqlite(
                 escape_ident(tbl)
             );
 
-            let mut tx = dst_conn.transaction()?;
-            let mut batch_count = 0usize;
             let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(col_names.len());
 
             if let Some(allow) = allowed_rowids {
                 if allow.is_empty() {
-                    tx.commit()?;
                     continue;
                 }
                 if allow.len() * 2 <= schema.row_count {
                     // Sparse subset fast-path: fetch directly by sorted rowid chunks via B-tree rowid index
                     let mut sorted_ids: Vec<i64> = allow.iter().copied().collect();
                     sorted_ids.sort_unstable();
-                    for chunk in sorted_ids.chunks(800) {
-                        let ph = vec!["?"; chunk.len()].join(", ");
-                        let chunk_sql = format!(
-                            "SELECT {quoted_cols} FROM \"{}\" WHERE rowid IN ({ph}) ORDER BY rowid",
-                            escape_ident(tbl)
-                        );
-                        let mut cstmt = src_conn.prepare_cached(&chunk_sql)?;
-                        let mut crows = cstmt.query(params_from_iter(chunk.iter()))?;
-                        while let Some(row) = crows.next()? {
-                            params.clear();
-                            for (i, cp_opt) in col_policies.iter().enumerate() {
-                                let val_ref = row.get_ref(i)?;
-                                params.push(transform_sqlite_value_cached(
-                                    val_ref,
-                                    cp_opt.as_ref(),
-                                    masker,
-                                    &mut memo,
-                                    auto_scrub_json,
-                                    col_is_unique[i],
-                                ));
-                            }
-                            {
-                                let mut ins_stmt = tx.prepare_cached(&insert_sql)?;
-                                ins_stmt.execute(params_from_iter(params.iter()))?;
-                            }
-                            total_out_rows += 1;
-                            batch_count += 1;
-                            if batch_count >= batch_size {
-                                tx.commit()?;
-                                tx = dst_conn.transaction()?;
-                                batch_count = 0;
+                    for batch_ids in sorted_ids.chunks(batch_size) {
+                        let tx = dst_conn.transaction()?;
+                        {
+                            let mut ins_stmt = tx.prepare(&insert_sql)?;
+                            for chunk in batch_ids.chunks(800) {
+                                let ph = vec!["?"; chunk.len()].join(", ");
+                                let chunk_sql = format!(
+                                    "SELECT {quoted_cols} FROM \"{}\" WHERE rowid IN ({ph}) ORDER BY rowid",
+                                    escape_ident(tbl)
+                                );
+                                let mut cstmt = src_conn.prepare_cached(&chunk_sql)?;
+                                let mut crows = cstmt.query(params_from_iter(chunk.iter()))?;
+                                while let Some(row) = crows.next()? {
+                                    params.clear();
+                                    for (i, cp_opt) in col_policies.iter().enumerate() {
+                                        let val_ref = row.get_ref(i)?;
+                                        params.push(transform_sqlite_value_cached(
+                                            val_ref,
+                                            cp_opt.as_ref(),
+                                            masker,
+                                            &mut memo,
+                                            auto_scrub_json,
+                                            col_is_unique[i],
+                                        ));
+                                    }
+                                    ins_stmt.execute(params_from_iter(params.iter()))?;
+                                    total_out_rows += 1;
+                                }
                             }
                         }
+                        tx.commit()?;
                     }
-                    tx.commit()?;
                     continue;
                 }
             }
 
             let mut sel_stmt = src_conn.prepare(&select_sql)?;
             let mut rows = sel_stmt.query([])?;
+            let mut done = false;
+            while !done {
+                let tx = dst_conn.transaction()?;
+                {
+                    let mut ins_stmt = tx.prepare(&insert_sql)?;
+                    let mut batch_count = 0usize;
+                    while batch_count < batch_size {
+                        let Some(row) = rows.next()? else {
+                            done = true;
+                            break;
+                        };
+                        let rowid: i64 = row.get(0)?;
+                        if let Some(allow) = allowed_rowids {
+                            if !allow.contains(&rowid) {
+                                continue;
+                            }
+                        }
 
-            while let Some(row) = rows.next()? {
-                let rowid: i64 = row.get(0)?;
-                if let Some(allow) = allowed_rowids {
-                    if !allow.contains(&rowid) {
-                        continue;
+                        params.clear();
+                        for (i, cp_opt) in col_policies.iter().enumerate() {
+                            let val_ref = row.get_ref(i + 1)?;
+                            let converted = transform_sqlite_value_cached(
+                                val_ref,
+                                cp_opt.as_ref(),
+                                masker,
+                                &mut memo,
+                                auto_scrub_json,
+                                col_is_unique[i],
+                            );
+                            params.push(converted);
+                        }
+
+                        ins_stmt.execute(params_from_iter(params.iter()))?;
+                        total_out_rows += 1;
+                        batch_count += 1;
                     }
                 }
-
-                params.clear();
-                for (i, cp_opt) in col_policies.iter().enumerate() {
-                    let val_ref = row.get_ref(i + 1)?;
-                    let converted = transform_sqlite_value_cached(
-                        val_ref,
-                        cp_opt.as_ref(),
-                        masker,
-                        &mut memo,
-                        auto_scrub_json,
-                        col_is_unique[i],
-                    );
-                    params.push(converted);
-                }
-
-                {
-                    let mut ins_stmt = tx.prepare_cached(&insert_sql)?;
-                    ins_stmt.execute(params_from_iter(params.iter()))?;
-                }
-                total_out_rows += 1;
-                batch_count += 1;
-
-                if batch_count >= batch_size {
-                    tx.commit()?;
-                    tx = dst_conn.transaction()?;
-                    batch_count = 0;
-                }
+                tx.commit()?;
             }
-            tx.commit()?;
         }
 
         // Recreate indexes, views, triggers
@@ -634,6 +630,8 @@ pub fn sqlite_to_sqldump(
         );
         let mut sel_stmt = src_conn.prepare(&select_sql)?;
         let mut rows = sel_stmt.query([])?;
+        let mut memo = MaskMemo::new();
+        let mut batch_tuples: Vec<String> = Vec::with_capacity(200);
 
         while let Some(row) = rows.next()? {
             let rowid: i64 = row.get(0)?;
@@ -645,16 +643,35 @@ pub fn sqlite_to_sqldump(
             let mut vals_sql = Vec::with_capacity(col_names.len());
             for (i, cp_opt) in col_policies.iter().enumerate() {
                 let val_ref = row.get_ref(i + 1)?;
-                let v = transform_sqlite_value(val_ref, cp_opt.as_ref(), masker, auto_scrub_json);
+                let v = transform_sqlite_value_cached(
+                    val_ref,
+                    cp_opt.as_ref(),
+                    masker,
+                    &mut memo,
+                    auto_scrub_json,
+                    false,
+                );
                 vals_sql.push(sqlite_val_to_sql_literal(&v));
             }
+            batch_tuples.push(format!("({})", vals_sql.join(", ")));
+            total_out_rows += 1;
+            if batch_tuples.len() >= 200 {
+                writeln!(
+                    w,
+                    "INSERT INTO \"{}\" ({quoted_cols}) VALUES {};",
+                    escape_ident(tbl),
+                    batch_tuples.join(", ")
+                )?;
+                batch_tuples.clear();
+            }
+        }
+        if !batch_tuples.is_empty() {
             writeln!(
                 w,
-                "INSERT INTO \"{}\" ({quoted_cols}) VALUES ({});",
+                "INSERT INTO \"{}\" ({quoted_cols}) VALUES {};",
                 escape_ident(tbl),
-                vals_sql.join(", ")
+                batch_tuples.join(", ")
             )?;
-            total_out_rows += 1;
         }
     }
 
@@ -712,16 +729,6 @@ fn collect_unique_columns(conn: &Connection, table: &str) -> anyhow::Result<Hash
         }
     }
     Ok(unique_cols)
-}
-
-fn transform_sqlite_value(
-    val_ref: ValueRef<'_>,
-    policy: Option<&ColumnPolicy>,
-    masker: &DeterministicMasker,
-    auto_scrub_json: bool,
-) -> rusqlite::types::Value {
-    let mut dummy = MaskMemo::new();
-    transform_sqlite_value_cached(val_ref, policy, masker, &mut dummy, auto_scrub_json, false)
 }
 
 fn transform_sqlite_value_cached(

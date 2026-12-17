@@ -102,7 +102,15 @@ pub fn scan_path(
 
 pub fn generate_policy(path: &Path, sample_rows: usize) -> anyhow::Result<VeilPolicy> {
     let scanner = PiiScanner::new(0.45, false);
-    let (report, graph) = scan_path(path, sample_rows, &scanner)?;
+    generate_policy_with_scanner(path, sample_rows, &scanner)
+}
+
+pub fn generate_policy_with_scanner(
+    path: &Path,
+    sample_rows: usize,
+    scanner: &PiiScanner,
+) -> anyhow::Result<VeilPolicy> {
+    let (report, graph) = scan_path(path, sample_rows, scanner)?;
 
     let mut tables: BTreeMap<String, TablePolicy> = BTreeMap::new();
     for finding in &report.findings {
@@ -186,8 +194,37 @@ pub fn generate_policy(path: &Path, sample_rows: usize) -> anyhow::Result<VeilPo
         },
         subset,
         relations: Vec::new(),
+        custom_rules: Vec::new(),
         tables,
     })
+}
+
+/// Scans `source` for `policy.custom_rules` and inserts matching column rules if not already overridden.
+pub fn populate_custom_rules_into_policy(
+    source: &Path,
+    policy: &mut VeilPolicy,
+) -> anyhow::Result<()> {
+    if policy.custom_rules.is_empty() {
+        return Ok(());
+    }
+    let scanner = PiiScanner::new(0.45, false).with_custom_rules(&policy.custom_rules)?;
+    let (report, _) = scan_path(source, 500, &scanner)?;
+    for finding in report.findings {
+        if finding.category != crate::pii::PiiCategory::Custom {
+            continue;
+        }
+        let tpol = policy.tables.entry(finding.table).or_default();
+        tpol.columns.entry(finding.column).or_insert(ColumnPolicy {
+            strategy: finding.recommended_strategy,
+            domain: Some("custom_rule".to_string()),
+            preserve_domain: None,
+            shift_days: None,
+            noise_pct: None,
+            replacement: None,
+            json_paths: BTreeMap::new(),
+        });
+    }
+    Ok(())
 }
 
 pub fn execute_run(

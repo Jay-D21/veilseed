@@ -28,6 +28,14 @@ pub enum VerifyOutputFormat {
     Html,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum GraphOutputFormat {
+    Table,
+    Mermaid,
+    Dot,
+    Json,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Discover PII, secrets, nested JSONPaths, and FK topology in any dataset
@@ -52,6 +60,9 @@ pub enum Commands {
         /// Include raw sample values in report (off by default for privacy)
         #[arg(long, default_value_t = false)]
         include_values: bool,
+        /// Optional veilseed.toml path to load [[custom_rules]]
+        #[arg(short, long)]
+        config: Option<PathBuf>,
     },
 
     /// Auto-generate a veilseed.toml anonymization & subsetting policy
@@ -92,6 +103,12 @@ pub enum Commands {
         /// SQL WHERE predicate for root table selection (SQLite)
         #[arg(long = "where")]
         where_clause: Option<String>,
+        /// Deterministic seed for subset sampling (default 42)
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Override masking strategy for a column (repeatable: --mask users.email=redact)
+        #[arg(long = "mask")]
+        mask_overrides: Vec<String>,
         /// Mutate the source dataset in-place (requires --yes-i-am-sure)
         #[arg(long, default_value_t = false)]
         in_place: bool,
@@ -118,6 +135,9 @@ pub enum Commands {
         /// Rows to sample for canary extraction
         #[arg(long, default_value_t = 500)]
         sample_rows: usize,
+        /// Fail on any residual MEDIUM/HIGH PII pattern or excessive statistical drift
+        #[arg(long, default_value_t = false)]
+        strict: bool,
     },
 
     /// Compare schemas, row counts, foreign keys, and redacted column samples
@@ -132,6 +152,18 @@ pub enum Commands {
         /// Show redacted side-by-side sample comparisons per PII column
         #[arg(long, default_value_t = false)]
         samples: bool,
+    },
+
+    /// Inspect foreign-key topology, cycle detection, and topological insertion order
+    Graph {
+        /// Path to SQLite DB, .sql dump, or directory
+        input: PathBuf,
+        /// Output format (table, mermaid, dot, json)
+        #[arg(long, value_enum, default_value_t = GraphOutputFormat::Table)]
+        format: GraphOutputFormat,
+        /// Optional output file path
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
 
     /// Start a local privacy-preserving MCP (Model Context Protocol) stdio server

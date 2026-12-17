@@ -76,6 +76,24 @@ pub fn render_html_dashboard(report: &VerificationReport) -> String {
     }
     tables_json.push(']');
 
+    let mut numeric_rows = String::new();
+    if report.numeric_fidelity.is_empty() {
+        numeric_rows.push_str(
+            "<tr><td colspan=\"5\" class=\"empty\">No numeric metrics evaluated.</td></tr>",
+        );
+    } else {
+        for nf in &report.numeric_fidelity {
+            numeric_rows.push_str(&format!(
+                "<tr><td><code>{}</code></td><td><code>{}</code></td><td>{:.2}</td><td>{:.2}</td><td>{:.1}%</td></tr>",
+                escape_html(&nf.table),
+                escape_html(&nf.column),
+                nf.source_mean,
+                nf.target_mean,
+                nf.mean_drift_pct
+            ));
+        }
+    }
+
     let mut leak_rows = String::new();
     if report.leaks.is_empty() {
         leak_rows.push_str("<tr><td colspan=\"4\" class=\"empty\">0 raw canary tokens survived in sanitized output.</td></tr>");
@@ -170,6 +188,14 @@ pub fn render_html_dashboard(report: &VerificationReport) -> String {
     <h2>Table Subsetting &amp; Statistical Null Fidelity</h2>
     <table>
       <thead><tr><th>Table</th><th>Source Rows</th><th>Target Rows</th><th>Retention</th><th>NULL Ratio (Src &rarr; Tgt)</th></tr></thead>
+      <tbody>{}</tbody>
+    </table>
+  </div>
+
+  <div class="card section">
+    <h2>Numeric Statistical Fidelity</h2>
+    <table>
+      <thead><tr><th>Table</th><th>Column</th><th>Source Mean</th><th>Target Mean</th><th>Mean Drift %</th></tr></thead>
       <tbody>{}</tbody>
     </table>
   </div>
@@ -296,6 +322,7 @@ pub fn render_html_dashboard(report: &VerificationReport) -> String {
         },
         report.residual_high_risk_findings,
         table_rows,
+        numeric_rows,
         leak_rows,
         target_findings_rows
     )

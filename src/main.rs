@@ -5,7 +5,7 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs;
 use std::process;
-use veilseed::cli::{Cli, Commands, ScanOutputFormat, VerifyOutputFormat};
+use veilseed::cli::{Cli, Commands, GraphOutputFormat, ScanOutputFormat, VerifyOutputFormat};
 use veilseed::config::{SubsetPolicy, VeilPolicy};
 use veilseed::demo::create_demo_database;
 use veilseed::doctor::run_doctor;
@@ -40,8 +40,13 @@ fn run() -> anyhow::Result<()> {
             output,
             fail_on_pii,
             include_values,
+            config,
         } => {
-            let scanner = PiiScanner::new(min_confidence, include_values);
+            let mut scanner = PiiScanner::new(min_confidence, include_values);
+            if let Some(cfg_path) = config {
+                let pol = VeilPolicy::from_file(&cfg_path)?;
+                scanner = scanner.with_custom_rules(&pol.custom_rules)?;
+            }
             let (report, graph) = scan_path(&input, sample_rows, &scanner)?;
 
             let rendered = match format {
@@ -138,6 +143,8 @@ fn run() -> anyhow::Result<()> {
             percent,
             limit,
             where_clause,
+            seed,
+            mask_overrides,
             in_place,
             yes_i_am_sure,
             json,
@@ -163,9 +170,13 @@ fn run() -> anyhow::Result<()> {
                     where_clause,
                     include_upstream: true,
                     include_downstream: true,
-                    seed: 42,
+                    seed: seed.unwrap_or(42),
                 });
-            } else if percent.is_some() || limit.is_some() || where_clause.is_some() {
+            } else if percent.is_some()
+                || limit.is_some()
+                || where_clause.is_some()
+                || seed.is_some()
+            {
                 if let Some(ref mut sub) = policy.subset {
                     if let Some(p) = percent {
                         sub.percent = Some(p);
@@ -176,10 +187,17 @@ fn run() -> anyhow::Result<()> {
                     if let Some(w) = where_clause {
                         sub.where_clause = Some(w);
                     }
+                    if let Some(s) = seed {
+                        sub.seed = s;
+                    }
                 }
             } else if !has_config {
                 // Without --config or explicit subset flags, scrub 100% of rows
                 policy.subset = None;
+            }
+
+            for spec in &mask_overrides {
+                policy.apply_mask_override(spec)?;
             }
 
             policy.validate()?;
@@ -216,8 +234,23 @@ fn run() -> anyhow::Result<()> {
             format,
             output,
             sample_rows,
+            strict,
         } => {
-            let report = verify_sanitization(&source, &target, sample_rows)?;
+            let mut report = verify_sanitization(&source, &target, sample_rows)?;
+            if strict {
+                let has_residual_pii = report
+                    .target_scan
+                    .findings
+                    .iter()
+                    .any(|f| f.severity == "HIGH" || f.severity == "MEDIUM");
+                let high_null_drift = report
+                    .table_comparisons
+                    .iter()
+                    .any(|tc| tc.null_drift_pct > 25.0);
+                if has_residual_pii || high_null_drift {
+                    report.passed = false;
+                }
+            }
             let rendered = match format {
                 VerifyOutputFormat::Json => serde_json::to_string_pretty(&report)?,
                 VerifyOutputFormat::Markdown => verify_report_to_markdown(&report),
@@ -256,6 +289,28 @@ fn run() -> anyhow::Result<()> {
                         ]);
                     }
                     println!("{tbl}");
+
+                    if !report.numeric_fidelity.is_empty() {
+                        let mut ntbl = Table::new();
+                        ntbl.load_preset(UTF8_FULL);
+                        ntbl.set_header(vec![
+                            "Table",
+                            "Numeric Column",
+                            "Source Mean",
+                            "Target Mean",
+                            "Mean Drift %",
+                        ]);
+                        for nf in &report.numeric_fidelity {
+                            ntbl.add_row(vec![
+                                nf.table.clone(),
+                                nf.column.clone(),
+                                format!("{:.2}", nf.source_mean),
+                                format!("{:.2}", nf.target_mean),
+                                format!("{:.1}%", nf.mean_drift_pct),
+                            ]);
+                        }
+                        println!("{ntbl}");
+                    }
                     String::new()
                 }
             };
@@ -436,6 +491,65 @@ fn run() -> anyhow::Result<()> {
                         ]);
                     }
                     println!("{stbl}");
+                }
+            }
+        }
+
+        Commands::Graph {
+            input,
+            format,
+            output,
+        } => {
+            let scanner = PiiScanner::new(0.45, false);
+            let (_, graph) = scan_path(&input, 50, &scanner)?;
+            let topo = graph.topological_order();
+            let cycles = graph.has_cycles();
+
+            let rendered = match format {
+                GraphOutputFormat::Mermaid => graph.to_mermaid(),
+                GraphOutputFormat::Dot => graph.to_dot(),
+                GraphOutputFormat::Json => serde_json::to_string_pretty(&json!({
+                    "tables": graph.tables,
+                    "edges": graph.edges,
+                    "topological_order": topo,
+                    "has_cycles": cycles,
+                }))?,
+                GraphOutputFormat::Table => {
+                    println!("{} {}", "VeilSeed Topology:".bold().cyan(), input.display());
+                    println!("  Tables            : {}", graph.tables.len());
+                    println!("  Foreign-Key Edges : {}", graph.edges.len());
+                    println!(
+                        "  Cycles Detected   : {}",
+                        if cycles {
+                            "YES (handled via FK-off load + fixed-point closure)".yellow()
+                        } else {
+                            "NO (DAG)".green()
+                        }
+                    );
+                    println!("  Emission Order    : {}", topo.join(" -> "));
+
+                    let mut tbl = Table::new();
+                    tbl.load_preset(UTF8_FULL);
+                    tbl.set_header(vec!["From Table", "Column", "References", "Target Col"]);
+                    for e in &graph.edges {
+                        tbl.add_row(vec![
+                            e.from_table.clone(),
+                            e.from_column.clone(),
+                            e.to_table.clone(),
+                            e.to_column.clone(),
+                        ]);
+                    }
+                    println!("{tbl}");
+                    String::new()
+                }
+            };
+
+            if !rendered.is_empty() {
+                if let Some(out_path) = output {
+                    fs::write(&out_path, &rendered)?;
+                    println!("Wrote graph to {}", out_path.display());
+                } else {
+                    println!("{rendered}");
                 }
             }
         }

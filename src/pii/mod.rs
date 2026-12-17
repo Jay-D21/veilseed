@@ -2,7 +2,8 @@ pub mod heuristics;
 pub mod json_scan;
 pub mod validators;
 
-use crate::config::MaskStrategy;
+use crate::config::{CustomRule, MaskStrategy};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -28,6 +29,7 @@ pub enum PiiCategory {
     PasswordHash,
     GeoCoordinate,
     PassportOrId,
+    Custom,
 }
 
 impl PiiCategory {
@@ -52,6 +54,7 @@ impl PiiCategory {
             PiiCategory::PasswordHash => "password_hash",
             PiiCategory::GeoCoordinate => "geo_coordinate",
             PiiCategory::PassportOrId => "passport_or_id",
+            PiiCategory::Custom => "custom_rule",
         }
     }
 
@@ -63,7 +66,8 @@ impl PiiCategory {
             | PiiCategory::SecretToken
             | PiiCategory::Jwt
             | PiiCategory::PasswordHash
-            | PiiCategory::PassportOrId => "HIGH",
+            | PiiCategory::PassportOrId
+            | PiiCategory::Custom => "HIGH",
             PiiCategory::Email
             | PiiCategory::Phone
             | PiiCategory::FullName
@@ -100,6 +104,7 @@ impl PiiCategory {
             }
             PiiCategory::GeoCoordinate => MaskStrategy::NumericNoise,
             PiiCategory::PassportOrId => MaskStrategy::HashToken,
+            PiiCategory::Custom => MaskStrategy::Redact,
         }
     }
 }
@@ -139,9 +144,19 @@ struct ColumnEvidence {
     json_hits: BTreeMap<(String, PiiCategory), (usize, Vec<String>)>,
 }
 
+#[derive(Clone)]
+pub struct CompiledCustomRule {
+    pub name: String,
+    pub regex: Regex,
+    pub severity: String,
+    pub strategy: MaskStrategy,
+    pub domain: Option<String>,
+}
+
 pub struct PiiScanner {
     pub min_confidence: f64,
     pub include_values: bool,
+    pub custom_rules: Vec<CompiledCustomRule>,
 }
 
 impl Default for PiiScanner {
@@ -149,6 +164,7 @@ impl Default for PiiScanner {
         Self {
             min_confidence: 0.45,
             include_values: false,
+            custom_rules: Vec::new(),
         }
     }
 }
@@ -158,7 +174,22 @@ impl PiiScanner {
         Self {
             min_confidence,
             include_values,
+            custom_rules: Vec::new(),
         }
+    }
+
+    pub fn with_custom_rules(mut self, rules: &[CustomRule]) -> anyhow::Result<Self> {
+        self.custom_rules.clear();
+        for r in rules {
+            self.custom_rules.push(CompiledCustomRule {
+                name: r.name.clone(),
+                regex: Regex::new(&r.pattern)?,
+                severity: r.severity.to_ascii_uppercase(),
+                strategy: r.strategy.clone(),
+                domain: r.domain.clone(),
+            });
+        }
+        Ok(self)
     }
 
     pub fn scan_column(
@@ -215,6 +246,42 @@ impl PiiScanner {
         }
 
         let mut findings = Vec::new();
+
+        // Check custom regex rules against non-null cell values (high priority!)
+        if !self.custom_rules.is_empty() && ev.sampled_non_null > 0 {
+            for rule in &self.custom_rules {
+                let mut rule_hits = 0usize;
+                let mut rule_samples = Vec::new();
+                for val in values.iter().flatten() {
+                    let t = val.trim();
+                    if !t.is_empty() && rule.regex.is_match(t) {
+                        rule_hits += 1;
+                        if self.include_values && rule_samples.len() < 3 {
+                            rule_samples.push(t.to_string());
+                        }
+                    }
+                }
+                if rule_hits > 0 {
+                    let ratio = rule_hits as f64 / ev.sampled_non_null as f64;
+                    let conf = (0.75 + 0.24 * ratio.min(1.0)).min(0.99);
+                    if conf >= self.min_confidence {
+                        findings.push(PiiFinding {
+                            table: table.to_string(),
+                            column: column.to_string(),
+                            json_path: None,
+                            category: PiiCategory::Custom,
+                            confidence: (conf * 100.0).round() / 100.0,
+                            severity: rule.severity.clone(),
+                            recommended_strategy: rule.strategy.clone(),
+                            matched_rows: rule_hits,
+                            sampled_rows: ev.sampled_non_null,
+                            signals: vec![format!("custom_rule:{}", rule.name)],
+                            sample_values: rule_samples,
+                        });
+                    }
+                }
+            }
+        }
 
         // Emit column-level findings
         if !ev.category_hits.is_empty() {

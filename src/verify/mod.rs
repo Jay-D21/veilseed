@@ -34,6 +34,15 @@ pub struct TableComparison {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NumericFidelity {
+    pub table: String,
+    pub column: String,
+    pub source_mean: f64,
+    pub target_mean: f64,
+    pub mean_drift_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerificationReport {
     pub passed: bool,
     pub source: String,
@@ -44,6 +53,8 @@ pub struct VerificationReport {
     pub foreign_key_violations: usize,
     pub residual_high_risk_findings: usize,
     pub table_comparisons: Vec<TableComparison>,
+    #[serde(default)]
+    pub numeric_fidelity: Vec<NumericFidelity>,
     pub target_scan: ScanReport,
     pub schema_graph: SchemaGraph,
 }
@@ -158,6 +169,7 @@ pub fn verify_sanitization(
         .count();
 
     let passed = leaks.is_empty() && fk_violations == 0 && residual_high_risk == 0;
+    let numeric_fidelity = compute_numeric_fidelity(source, target, &src_graph).unwrap_or_default();
 
     Ok(VerificationReport {
         passed,
@@ -169,6 +181,7 @@ pub fn verify_sanitization(
         foreign_key_violations: fk_violations,
         residual_high_risk_findings: residual_high_risk,
         table_comparisons,
+        numeric_fidelity,
         target_scan: tgt_scan,
         schema_graph: if !tgt_graph.tables.is_empty() {
             tgt_graph
@@ -176,6 +189,65 @@ pub fn verify_sanitization(
             src_graph
         },
     })
+}
+
+fn compute_numeric_fidelity(
+    source: &Path,
+    target: &Path,
+    graph: &SchemaGraph,
+) -> anyhow::Result<Vec<NumericFidelity>> {
+    if detect_format(source)? != DataFormat::Sqlite || detect_format(target)? != DataFormat::Sqlite
+    {
+        return Ok(Vec::new());
+    }
+    let src_conn = sqlite::open_readonly(source)?;
+    let tgt_conn = sqlite::open_readonly(target)?;
+    let fk_cols: HashSet<(String, String)> = graph
+        .edges
+        .iter()
+        .map(|e| (e.from_table.clone(), e.from_column.clone()))
+        .collect();
+
+    let mut out = Vec::new();
+    for (tbl, schema) in &graph.tables {
+        for col in &schema.columns {
+            if col.is_pk || fk_cols.contains(&(tbl.clone(), col.name.clone())) {
+                continue;
+            }
+            let up = col.col_type.to_ascii_uppercase();
+            if !(up.contains("INT")
+                || up.contains("REAL")
+                || up.contains("NUM")
+                || up.contains("DEC")
+                || up.contains("FLOAT"))
+            {
+                continue;
+            }
+            let sql = format!(
+                "SELECT AVG(CAST(\"{}\" AS REAL)) FROM \"{}\" WHERE \"{}\" IS NOT NULL",
+                sqlite::escape_ident(&col.name),
+                sqlite::escape_ident(tbl),
+                sqlite::escape_ident(&col.name)
+            );
+            let s_mean: Option<f64> = src_conn.query_row(&sql, [], |r| r.get(0)).ok().flatten();
+            let t_mean: Option<f64> = tgt_conn.query_row(&sql, [], |r| r.get(0)).ok().flatten();
+            if let (Some(sm), Some(tm)) = (s_mean, t_mean) {
+                let drift = if sm.abs() > 1e-9 {
+                    (((tm - sm).abs() / sm.abs()) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                out.push(NumericFidelity {
+                    table: tbl.clone(),
+                    column: col.name.clone(),
+                    source_mean: (sm * 100.0).round() / 100.0,
+                    target_mean: (tm * 100.0).round() / 100.0,
+                    mean_drift_pct: drift,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn push_canary_value(
@@ -687,6 +759,17 @@ pub fn verify_report_to_markdown(report: &VerificationReport) -> String {
             "| `{}` | {} | {} | {:.1}% | {:.1}% |\n",
             tc.table, tc.source_rows, tc.target_rows, tc.retention_pct, tc.null_drift_pct
         ));
+    }
+    if !report.numeric_fidelity.is_empty() {
+        md.push_str("\n## Numeric Mean Fidelity\n\n");
+        md.push_str("| Table | Column | Source Mean | Target Mean | Drift % |\n");
+        md.push_str("|---|---|---|---|---|\n");
+        for nf in &report.numeric_fidelity {
+            md.push_str(&format!(
+                "| `{}` | `{}` | {:.2} | {:.2} | {:.1}% |\n",
+                nf.table, nf.column, nf.source_mean, nf.target_mean, nf.mean_drift_pct
+            ));
+        }
     }
     md
 }

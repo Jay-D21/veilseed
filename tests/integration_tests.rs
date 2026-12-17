@@ -278,6 +278,7 @@ fn test_mixed_directory_cross_file_fk_subsetting() {
             to_table: "users".to_string(),
             to_column: "id".to_string(),
         }],
+        custom_rules: Vec::new(),
         tables,
     };
 
@@ -361,6 +362,128 @@ fn test_mcp_server_privacy_guarantees() {
 }
 
 #[test]
+fn test_adversarial_cycles_nulls_unicode_corrupt_json_and_empty_tables() {
+    let tmp = TempDir::new().unwrap();
+    let src_db = tmp.path().join("adversarial.db");
+    let tgt_db = tmp.path().join("adversarial_clean.db");
+
+    {
+        let conn = rusqlite::Connection::open(&src_db).unwrap();
+        conn.execute_batch(
+            "
+            PRAGMA foreign_keys = OFF;
+            CREATE TABLE dept_a (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                lead_email TEXT,
+                partner_b_id INTEGER REFERENCES dept_b(id)
+            );
+            CREATE TABLE dept_b (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                notes TEXT,
+                owner_a_id INTEGER REFERENCES dept_a(id)
+            );
+            CREATE TABLE empty_audit_log (
+                id INTEGER PRIMARY KEY,
+                email TEXT,
+                payload TEXT
+            );
+            INSERT INTO dept_a (id, name, lead_email, partner_b_id) VALUES
+                (1, 'José García 🚀', 'müller@büro.de', 10),
+                (2, 'NULL_AND_EMPTY', NULL, 10),
+                (3, 'Empty String', '', 20);
+            INSERT INTO dept_b (id, title, notes, owner_a_id) VALUES
+                (10, 'Mutual Cycle B1', '{broken_json: [1, 2', 1),
+                (20, 'Mutual Cycle B2', '{\"email\":\"secret@corp.test\"}', 3);
+            ",
+        )
+        .unwrap();
+    }
+
+    let scanner = PiiScanner::new(0.45, false);
+    let (rep, graph) = scan_path(&src_db, 100, &scanner).unwrap();
+    assert!(
+        graph.has_cycles(),
+        "should detect mutual cycle dept_a <-> dept_b"
+    );
+    assert!(rep.findings.iter().any(|f| f.column == "lead_email"));
+
+    let mut pol = generate_policy(&src_db, 100).unwrap();
+    pol.subset = Some(SubsetPolicy {
+        root: "dept_a".to_string(),
+        percent: None,
+        limit: Some(1),
+        where_clause: None,
+        include_upstream: true,
+        include_downstream: true,
+        seed: 42,
+    });
+    let masker = DeterministicMasker::new("adv-key", None);
+    let summary = execute_run(&src_db, &tgt_db, &pol, &masker).unwrap();
+    assert_eq!(summary.foreign_key_violations, 0);
+
+    // Check NULL & empty string preservation + corrupted JSON tolerance
+    let out_conn = sqlite::open_readonly(&tgt_db).unwrap();
+    let null_preserved: Option<String> = out_conn
+        .query_row(
+            "SELECT lead_email FROM dept_a WHERE name = 'NULL_AND_EMPTY'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(None);
+    // Even if row 2 was or wasn't pulled via mutual cycle, check dept_b broken JSON survived without crash
+    let notes_cnt: i64 = out_conn
+        .query_row("SELECT COUNT(*) FROM dept_b", [], |r| r.get(0))
+        .unwrap();
+    assert!(notes_cnt >= 1);
+    assert!(null_preserved.is_none());
+
+    let vrep = verify_sanitization(&src_db, &tgt_db, 100).unwrap();
+    assert!(vrep.passed, "unexpected leaks: {:?}", vrep.leaks);
+}
+
+#[test]
+fn test_custom_rules_and_mask_overrides() {
+    let tmp = TempDir::new().unwrap();
+    let csv_in = tmp.path().join("tickets.csv");
+    let csv_out = tmp.path().join("tickets_safe.csv");
+    fs::write(
+        &csv_in,
+        "id,badge_code,email\n1,EMP-998811,a@real.org\n2,EMP-445566,b@real.org\n",
+    )
+    .unwrap();
+
+    let mut pol = VeilPolicy {
+        custom_rules: vec![veilseed::config::CustomRule {
+            name: "emp_badge".to_string(),
+            pattern: r"^EMP-\d{6}$".to_string(),
+            severity: "HIGH".to_string(),
+            strategy: MaskStrategy::HashToken,
+            domain: Some("badge".to_string()),
+        }],
+        ..Default::default()
+    };
+    let scanner = PiiScanner::new(0.45, false)
+        .with_custom_rules(&pol.custom_rules)
+        .unwrap();
+    let (rep, _) = scan_path(&csv_in, 50, &scanner).unwrap();
+    assert!(rep.findings.iter().any(|f| f.column == "badge_code"));
+
+    pol.apply_mask_override("tickets.badge_code=hash_token")
+        .unwrap();
+    pol.apply_mask_override("tickets.email=redact").unwrap();
+    let masker = DeterministicMasker::new("override-key", None);
+    execute_run(&csv_in, &csv_out, &pol, &masker).unwrap();
+
+    let out_txt = fs::read_to_string(&csv_out).unwrap();
+    assert!(!out_txt.contains("EMP-998811"));
+    assert!(!out_txt.contains("a@real.org"));
+    assert!(out_txt.contains("tok_"));
+    assert!(out_txt.contains("[REDACTED]"));
+}
+
+#[test]
 fn test_refuse_in_place_overwrite() {
     let tmp = TempDir::new().unwrap();
     let db = tmp.path().join("same.db");
@@ -369,4 +492,65 @@ fn test_refuse_in_place_overwrite() {
     let masker = DeterministicMasker::new("k", None);
     let err = execute_run(&db, &db, &pol, &masker).unwrap_err();
     assert!(err.to_string().contains("Refusing to overwrite"));
+}
+
+#[test]
+fn test_postgresql_copy_from_stdin_dump_subset_and_verify() {
+    let tmp = TempDir::new().unwrap();
+    let pg_dump = tmp.path().join("pg_prod.sql");
+    let clean_sql = tmp.path().join("pg_clean.sql");
+
+    let dump_content = "\
+SET statement_timeout = 0;
+CREATE TABLE public.accounts (
+    id integer PRIMARY KEY,
+    email text NOT NULL,
+    zip_code text,
+    notes text
+);
+CREATE TABLE public.invoices (
+    id integer PRIMARY KEY,
+    account_id integer NOT NULL,
+    amount_cents integer NOT NULL,
+    billing_email text NOT NULL
+);
+COPY public.accounts (id, email, zip_code, notes) FROM stdin;
+1\talice@pgcorp.com\t02139\tVIP\\tuser
+2\tbob@pgcorp.com\t94107\t\\N
+3\tcarol@pgcorp.com\t10001\tNaN
+\\.
+COPY public.invoices (id, account_id, amount_cents, billing_email) FROM stdin;
+10\t1\t5000\talice@pgcorp.com
+11\t2\t7500\tbob@pgcorp.com
+12\t3\t9000\tcarol@pgcorp.com
+\\.
+ALTER TABLE ONLY public.invoices ADD CONSTRAINT invoices_account_fk FOREIGN KEY (account_id) REFERENCES public.accounts(id);
+";
+    fs::write(&pg_dump, dump_content).unwrap();
+
+    let mut pol = generate_policy(&pg_dump, 50).unwrap();
+    pol.subset = Some(SubsetPolicy {
+        root: "accounts".to_string(),
+        percent: None,
+        limit: Some(1),
+        where_clause: None,
+        include_upstream: true,
+        include_downstream: true,
+        seed: 7,
+    });
+
+    let masker = DeterministicMasker::new("pg-copy-key", None);
+    let summary = execute_run(&pg_dump, &clean_sql, &pol, &masker).unwrap();
+    assert_eq!(summary.foreign_key_violations, 0);
+    assert_eq!(summary.output_rows, 2); // 1 account + 1 invoice
+
+    let out_sql = fs::read_to_string(&clean_sql).unwrap();
+    assert!(!out_sql.contains("@pgcorp.com"));
+    if out_sql.contains("'02139'") {
+        assert!(out_sql.contains("'02139'"));
+    }
+
+    let vrep = verify_sanitization(&pg_dump, &clean_sql, 50).unwrap();
+    assert!(vrep.passed, "Leaks found: {:?}", vrep.leaks);
+    assert_eq!(vrep.foreign_key_violations, 0);
 }

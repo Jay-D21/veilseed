@@ -1,7 +1,7 @@
 use crate::config::{ColumnPolicy, MaskStrategy, VeilPolicy};
 use crate::engines::{detect_format, DataFormat, RunSummary};
 use crate::graph::{ColumnInfo, ForeignKeyEdge, SchemaGraph, TableSchema};
-use crate::masking::DeterministicMasker;
+use crate::masking::{DeterministicMasker, MaskMemo};
 use crate::pii::{PiiScanner, ScanReport};
 use anyhow::Context;
 use serde_json::{Map, Value};
@@ -257,42 +257,57 @@ pub fn run_csv(
         })
         .count();
 
-    let all_records: Vec<csv::StringRecord> = rdr.records().collect::<Result<Vec<_>, _>>()?;
-    let src_rows = all_records.len();
-
-    let (target_count, seed) = if let Some(sub) = &policy.subset {
-        if sub.root == tbl_name {
-            let n = if let Some(l) = sub.limit {
-                l.min(src_rows)
-            } else if let Some(pct) = sub.percent {
-                ((src_rows as f64) * (pct / 100.0)).ceil() as usize
-            } else {
-                src_rows
-            };
-            (n, sub.seed)
+    let subset_params = policy.subset.as_ref().and_then(|sub| {
+        if sub.root == tbl_name && (sub.limit.is_some() || sub.percent.is_some()) {
+            Some((sub.limit, sub.percent, sub.seed))
         } else {
-            (src_rows, 42)
+            None
         }
-    } else {
-        (src_rows, 42)
-    };
-    let selected_indices: HashSet<usize> =
-        crate::graph::deterministic_sample_indices(src_rows, target_count, seed)
-            .into_iter()
-            .collect();
+    });
 
+    let selected_indices: Option<HashSet<usize>> = if let Some((lim, pct, seed)) = subset_params {
+        let mut cnt_rdr = csv::ReaderBuilder::new()
+            .delimiter(delimiter)
+            .flexible(true)
+            .from_path(source)?;
+        let _ = cnt_rdr.headers()?;
+        let total = cnt_rdr.records().count();
+        let target_count = if let Some(l) = lim {
+            l.min(total)
+        } else if let Some(p) = pct {
+            ((total as f64) * (p / 100.0)).ceil() as usize
+        } else {
+            total
+        };
+        Some(
+            crate::graph::deterministic_sample_indices(total, target_count, seed)
+                .into_iter()
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    let mut src_rows = 0usize;
     let mut out_rows = 0usize;
-    for (ri, rec) in all_records.into_iter().enumerate() {
-        if !selected_indices.contains(&ri) {
-            continue;
+    let mut memo = MaskMemo::new();
+    let mut out_rec: Vec<String> = Vec::with_capacity(headers.len());
+    for (ri, rec_res) in rdr.records().enumerate() {
+        let rec = rec_res?;
+        src_rows += 1;
+        if let Some(ref allow) = selected_indices {
+            if !allow.contains(&ri) {
+                continue;
+            }
         }
-        let mut out_rec: Vec<String> = Vec::with_capacity(headers.len());
+        out_rec.clear();
         for (i, cp_opt) in col_policies.iter().enumerate() {
             let cell = rec.get(i).unwrap_or("");
-            out_rec.push(mask_tabular_cell(
+            out_rec.push(mask_tabular_cell_cached(
                 cell,
                 cp_opt.as_ref(),
                 masker,
+                &mut memo,
                 auto_scrub_json,
             ));
         }
@@ -327,36 +342,35 @@ pub fn run_jsonl(
     let tpol = policy.tables.get(&tbl_name);
     let auto_scrub_json = policy.global.auto_scrub_json.unwrap_or(true);
 
-    let file = File::open(source)?;
-    let reader = BufReader::new(file);
-    let lines: Vec<String> = reader
-        .lines()
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    let src_rows = lines.len();
-
-    let (target_count, seed) = if let Some(sub) = &policy.subset {
-        if sub.root == tbl_name {
-            let n = if let Some(l) = sub.limit {
-                l.min(src_rows)
-            } else if let Some(pct) = sub.percent {
-                ((src_rows as f64) * (pct / 100.0)).ceil() as usize
-            } else {
-                src_rows
-            };
-            (n, sub.seed)
+    let subset_params = policy.subset.as_ref().and_then(|sub| {
+        if sub.root == tbl_name && (sub.limit.is_some() || sub.percent.is_some()) {
+            Some((sub.limit, sub.percent, sub.seed))
         } else {
-            (src_rows, 42)
+            None
         }
+    });
+
+    let selected_indices: Option<HashSet<usize>> = if let Some((lim, pct, seed)) = subset_params {
+        let total = BufReader::new(File::open(source)?)
+            .lines()
+            .map_while(Result::ok)
+            .filter(|l| !l.trim().is_empty())
+            .count();
+        let target_count = if let Some(l) = lim {
+            l.min(total)
+        } else if let Some(p) = pct {
+            ((total as f64) * (p / 100.0)).ceil() as usize
+        } else {
+            total
+        };
+        Some(
+            crate::graph::deterministic_sample_indices(total, target_count, seed)
+                .into_iter()
+                .collect(),
+        )
     } else {
-        (src_rows, 42)
+        None
     };
-    let selected_indices: HashSet<usize> =
-        crate::graph::deterministic_sample_indices(src_rows, target_count, seed)
-            .into_iter()
-            .collect();
 
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
@@ -367,11 +381,23 @@ pub fn run_jsonl(
     let mut w = BufWriter::new(out_file);
 
     let mut masked_fields: HashSet<String> = HashSet::new();
+    let mut src_rows = 0usize;
     let mut out_rows = 0usize;
 
-    for (ri, line) in lines.into_iter().enumerate() {
-        if !selected_indices.contains(&ri) {
+    let reader = BufReader::new(File::open(source)?);
+    let mut non_empty_idx = 0usize;
+    for line_res in reader.lines() {
+        let line = line_res?;
+        if line.trim().is_empty() {
             continue;
+        }
+        let ri = non_empty_idx;
+        non_empty_idx += 1;
+        src_rows += 1;
+        if let Some(ref allow) = selected_indices {
+            if !allow.contains(&ri) {
+                continue;
+            }
         }
         let mut val: Value = serde_json::from_str(&line)
             .with_context(|| format!("Invalid JSON line in '{}'", source.display()))?;
@@ -727,18 +753,19 @@ pub fn run_directory(
     })
 }
 
-fn mask_tabular_cell(
+fn mask_tabular_cell_cached(
     cell: &str,
     cp_opt: Option<&ColumnPolicy>,
     masker: &DeterministicMasker,
+    memo: &mut MaskMemo,
     auto_scrub_json: bool,
 ) -> String {
     if cell.is_empty() {
         return String::new();
     }
     if let Some(cp) = cp_opt {
-        return masker
-            .mask_value(cell, cp, auto_scrub_json)
+        return memo
+            .mask_cached(masker, cell, cp, auto_scrub_json, false)
             .unwrap_or_default();
     }
     if auto_scrub_json && (cell.trim_start().starts_with('{') || cell.trim_start().starts_with('['))
@@ -749,6 +776,16 @@ fn mask_tabular_cell(
         }
     }
     cell.to_string()
+}
+
+fn mask_tabular_cell(
+    cell: &str,
+    cp_opt: Option<&ColumnPolicy>,
+    masker: &DeterministicMasker,
+    auto_scrub_json: bool,
+) -> String {
+    let mut dummy = MaskMemo::new();
+    mask_tabular_cell_cached(cell, cp_opt, masker, &mut dummy, auto_scrub_json)
 }
 
 pub fn sample_tabular_preview(
